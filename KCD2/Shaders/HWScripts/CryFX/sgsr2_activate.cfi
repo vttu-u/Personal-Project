@@ -1,0 +1,367 @@
+// Danny Huynh [Qualcomm]: Added SGSR Activate
+
+/*
+**
+** reference from
+Kurt Akeley and Jonathan Su, "Minimum Triangle Separation for Correct Z-Buffer Occlusion", 
+http://www.cs.cmu.edu/afs/cs/academic/class/15869-f11/www/readings/akeley06_triseparation.pdf
+https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/master/src/ffx-fsr2-api/shaders/ffx_fsr2_depth_clip.h
+under MIT license
+*/
+
+Texture2D<half4> DilatedMotionDepthLuma : register(t0);
+Texture2D<half4> PrevDilatedMotionDepthLuma : register(t1);
+Texture2D<uint> ReconstructedPreviousNearestDepth : register(t2);
+
+SamplerState PointClamp : register(s0);
+SamplerState LinearClamp : register(s1);
+
+RWTexture2D<half2> ReactiveMask : register(u0);
+RWTexture2D<half> NewLocks : register(u1);
+
+
+int2 RenderSize()
+{
+    return params.RenderSize;
+}
+
+float ConvertFromDeviceDepthToViewSpace(float fDeviceDepth)
+{
+    return -params.DeviceToViewDepth[2] / (fDeviceDepth * params.DeviceToViewDepth[1] - params.DeviceToViewDepth[0]);
+}
+
+float LoadReconstructedPrevDepth(uint2 iPxPos)
+{
+    return asfloat(ReconstructedPreviousNearestDepth[iPxPos]);
+}
+
+float ComputeSampleDepthClip(int2 iPxSamplePos, float fPreviousDepth, float fPreviousDepthBilinearWeight, float fCurrentDepthViewSpace)
+{
+    float fPrevNearestDepthViewSpace = abs(ConvertFromDeviceDepthToViewSpace(fPreviousDepth));
+
+    const float fHalfViewportWidth = params.RenderSize.x * 0.5f;
+    float fDepthThreshold = min(fCurrentDepthViewSpace, fPrevNearestDepthViewSpace);
+
+    const float Ksep = 1.37e-05f;
+    float fRequiredDepthSeparation = Ksep * fDepthThreshold * params.cameraFovAngleHor * fHalfViewportWidth;
+    float fDepthDiff = fCurrentDepthViewSpace - fPrevNearestDepthViewSpace;
+
+    float fDepthClipFactor = (fDepthDiff > 0) ? saturate(fRequiredDepthSeparation / fDepthDiff) : 1.0f;
+
+    const float DepthClipBaseScale = 4.0f;
+    return fPreviousDepthBilinearWeight * fDepthClipFactor * lerp(1.0f, DepthClipBaseScale, saturate(fDepthDiff * fDepthDiff));
+}
+
+bool IsOnScreen(int2 pos, int2 size)
+{
+    return all(pos >= int2(0, 0)) && all(pos < size);
+}
+
+float ComputeDepthClip(float2 fUvSample, float fCurrentDepthViewSpace)
+{
+    float2 fPxSample = fUvSample * RenderSize() - 0.5f;
+    int2 iPxSample = int2(floor(fPxSample));
+    float2 fPxFrac = frac(fPxSample);
+
+    const float fBilinearWeights[2][2] = {
+        {
+            (1 - fPxFrac.x) * (1 - fPxFrac.y),
+            (fPxFrac.x) * (1 - fPxFrac.y)
+        },
+        {
+            (1 - fPxFrac.x) * (fPxFrac.y),
+            (fPxFrac.x) * (fPxFrac.y)
+        }
+    };
+
+    float fDepth = 0.0f;
+    float fWeightSum = 0.0f;
+    for (int y = 0; y <= 1; ++y) {
+        for (int x = 0; x <= 1; ++x) {
+            int2 iSamplePos = iPxSample + int2(x, y);
+            if (IsOnScreen(iSamplePos, RenderSize())) {
+                float fBilinearWeight = fBilinearWeights[y][x];
+                const float reconstructedDepthBilinearWeightThreshold = 0.05;
+                if (fBilinearWeight > reconstructedDepthBilinearWeightThreshold) {
+                    fDepth += ComputeSampleDepthClip(iSamplePos, LoadReconstructedPrevDepth(iSamplePos), fBilinearWeight, fCurrentDepthViewSpace);
+                    fWeightSum += fBilinearWeight;
+                }
+            }
+        }
+    }
+    return (fWeightSum > 0) ? saturate(1.0f - (fDepth / fWeightSum)) : 0.0f;
+}
+
+half ComputeMotionDivergence(uint2 iPxPos){
+    half minconvergence = 1.0f;
+    const half MotionVectorVelocityEpsilon = 1e-02f;
+    half2 fNucleusMotion = DilatedMotionDepthLuma[iPxPos].xy;
+    half fNucleusVelocityLr = length(fNucleusMotion * params.RenderSize);
+    half fMaxVelocityUv = length(fNucleusMotion);
+    if(fNucleusVelocityLr > MotionVectorVelocityEpsilon){
+        [unroll]
+        for (int y = -1; y <= 1; ++y){
+            [unroll]
+            for (int x = -1; x <= 1; ++x){
+                int2 sp = ClampLoad(iPxPos, int2(x,y), params.RenderSize);
+                half2 fMotion = DilatedMotionDepthLuma[sp].xy;
+                half fVelocityUv = length(fMotion);
+                fMaxVelocityUv = max(fVelocityUv, fMaxVelocityUv);
+                fVelocityUv = max(fVelocityUv, fMaxVelocityUv);
+                minconvergence = min(minconvergence, dot(fMotion / fVelocityUv, fNucleusMotion / fVelocityUv));
+            }
+        }
+    }
+    return saturate(1.0 - minconvergence) * saturate(fMaxVelocityUv / 0.01f);
+}
+
+float ComputeDepthDivergence(uint2 iPxPos){
+#ifdef GSR_OPTION_INVERTED_DEPTH
+    float fMaxDistInMeters = ConvertFromDeviceDepthToViewSpace(0.0);
+#else
+    float fMaxDistInMeters = ConvertFromDeviceDepthToViewSpace(1.0);
+#endif
+    float fDepthMax = 0.0;
+    float fDepthMin = fMaxDistInMeters;
+    int iMaxDitFound = 0;
+    [unroll] 
+    for (int y = -1; y < 2; y++){
+        [unroll] 
+        for (int x = -1; x < 2; x++){
+            int2 iOffset = int2(x, y);
+            int2 iSamplePos = iPxPos+iOffset;
+            float fOnScreenFactor = all(iSamplePos < params.RenderSize) ? 1.0f : 0.0f;
+            float fDepth = ConvertFromDeviceDepthToViewSpace(DilatedMotionDepthLuma[iSamplePos].z) * fOnScreenFactor;
+            iMaxDitFound |= (fMaxDistInMeters == fDepth);
+            fDepthMin = min(fDepthMin, fDepth);
+            fDepthMax = max(fDepthMax, fDepth);
+        }
+    }
+    return (1.0 - fDepthMin / fDepthMax) * (bool(iMaxDitFound) ? 0.0 : 1.0f);
+}
+
+float ComputeTemporalMotionDivergence(uint2 iPxPos){
+    float2 fUv = (float2(iPxPos) + 0.5f) / float2(params.RenderSize);
+    float2 fMotionVector = DilatedMotionDepthLuma[iPxPos].xy;
+    float2 fReprojectedHrUv = fUv + fMotionVector;
+    float2 fPrevMotionVector = PrevDilatedMotionDepthLuma.SampleLevel(LinearClamp, fReprojectedHrUv, 0).xy;
+    float fPxDistance = length(fMotionVector * params.RenderSize);
+    return fPxDistance > 1.0f ? lerp(0.0f, 1.0f - saturate(length(fPrevMotionVector) / length(fMotionVector)), saturate(pow(fPxDistance / 20.0f, 3.0f))) : 0;
+}
+
+int2 ComputeHrPosFromLrPos(int2 iPxLrPos, float2 jitter)
+{
+    float2 fSrcJitteredPos = float2(iPxLrPos) + 0.5f - jitter;
+    float2 fLrPosInHr = (fSrcJitteredPos / params.RenderSize) * params.DisplaySize;
+    int2 iPxHrPos = int2(floor(fLrPosInHr));
+    return iPxHrPos;
+}
+
+uint SETBIT(uint x) { return 1u << x; }
+
+bool ComputeThinFeatureConfidence(int2 pos)
+{
+    float2 gatherCoord = float2(pos) / float2(params.RenderSize);
+    half4 topLeftLumas = DilatedMotionDepthLuma.GatherAlpha(PointClamp, gatherCoord);
+    half fNucleus = topLeftLumas.y;
+
+    /*  0 1 2
+        3 4 5
+        6 7 8  */
+
+//#define SETBIT(x) (1U << x)
+
+    uint mask = SETBIT(4); // flag fNucleus as similar
+
+    const uint uNumRejectionMasks = 4;
+    const uint uRejectionMasks[uNumRejectionMasks] = {
+        SETBIT(0) | SETBIT(1) | SETBIT(3) | SETBIT(4), // Upper left
+        SETBIT(1) | SETBIT(2) | SETBIT(4) | SETBIT(5), // Upper right
+        SETBIT(3) | SETBIT(4) | SETBIT(6) | SETBIT(7), // Lower left
+        SETBIT(4) | SETBIT(5) | SETBIT(7) | SETBIT(8), // Lower right
+    };
+
+    half similar_threshold = 1.05f;
+    //half similar_threshold = 0.9f;
+    half dissimilarLumaMin = FLT_FP16_MAX;
+    half dissimilarLumaMax = 0;
+
+    /////// luma at position 0  /////
+    int idx = 0;
+    half sampleLuma = topLeftLumas.w;
+    half difference = max(sampleLuma, fNucleus) / min(sampleLuma, fNucleus);
+    if (difference > 0 && (difference < similar_threshold))
+    {
+        mask |= SETBIT(idx);
+    }
+    else
+    {
+        dissimilarLumaMin = min(dissimilarLumaMin, sampleLuma);
+        dissimilarLumaMax = max(dissimilarLumaMax, sampleLuma);
+    }
+
+    /////// luma at position 1  /////
+    idx = 1;
+    sampleLuma = topLeftLumas.z;
+    difference = max(sampleLuma, fNucleus) / min(sampleLuma, fNucleus);
+    if (difference > 0 && (difference < similar_threshold))
+    {
+        mask |= SETBIT(idx);
+    }
+    else
+    {
+        dissimilarLumaMin = min(dissimilarLumaMin, sampleLuma);
+        dissimilarLumaMax = max(dissimilarLumaMax, sampleLuma);
+    }
+
+    /////// luma at position 3  /////
+    idx = 3;
+    sampleLuma = topLeftLumas.x;
+    difference = max(sampleLuma, fNucleus) / min(sampleLuma, fNucleus);
+    if (difference > 0 && (difference < similar_threshold))
+    {
+        mask |= SETBIT(idx);
+    }
+    else
+    {
+        dissimilarLumaMin = min(dissimilarLumaMin, sampleLuma);
+        dissimilarLumaMax = max(dissimilarLumaMax, sampleLuma);
+    }
+
+    /////// early skip after topleft  /////
+    if ((mask & uRejectionMasks[0]) == uRejectionMasks[0])
+    {
+        return false;
+    }
+
+    gatherCoord = float2(pos + int2(1, 1)) / float2(params.RenderSize);
+    half4 bottomRightLumas = DilatedMotionDepthLuma.GatherAlpha(PointClamp, gatherCoord);
+    /////// luma at position 5  /////
+    idx = 5;
+    sampleLuma = bottomRightLumas.z;
+    difference = max(sampleLuma, fNucleus) / min(sampleLuma, fNucleus);
+    if (difference > 0 && (difference < similar_threshold))
+    {
+        mask |= SETBIT(idx);
+    }
+    else
+    {
+        dissimilarLumaMin = min(dissimilarLumaMin, sampleLuma);
+        dissimilarLumaMax = max(dissimilarLumaMax, sampleLuma);
+    }
+    /////// luma at position 7  /////
+    idx = 7;
+    sampleLuma = bottomRightLumas.x;
+    difference = max(sampleLuma, fNucleus) / min(sampleLuma, fNucleus);
+    if (difference > 0 && (difference < similar_threshold))
+    {
+        mask |= SETBIT(idx);
+    }
+    else
+    {
+        dissimilarLumaMin = min(dissimilarLumaMin, sampleLuma);
+        dissimilarLumaMax = max(dissimilarLumaMax, sampleLuma);
+    }
+    /////// luma at position 8  /////
+    idx = 8;
+    sampleLuma = bottomRightLumas.y;
+    difference = max(sampleLuma, fNucleus) / min(sampleLuma, fNucleus);
+    if (difference > 0 && (difference < similar_threshold))
+    {
+        mask |= SETBIT(idx);
+    }
+    else
+    {
+        dissimilarLumaMin = min(dissimilarLumaMin, sampleLuma);
+        dissimilarLumaMax = max(dissimilarLumaMax, sampleLuma);
+    }
+
+    /////// early skip after bottom right  /////
+    if ((mask & uRejectionMasks[3]) == uRejectionMasks[3])
+    {
+        return false;
+    }
+
+    /////// luma at position 2  /////
+    idx = 2;
+    sampleLuma = DilatedMotionDepthLuma[pos + int2(1, -1)].w;
+    difference = max(sampleLuma, fNucleus) / min(sampleLuma, fNucleus);
+    if (difference > 0 && (difference < similar_threshold))
+    {
+        mask |= SETBIT(idx);
+    }
+    else
+    {
+        dissimilarLumaMin = min(dissimilarLumaMin, sampleLuma);
+        dissimilarLumaMax = max(dissimilarLumaMax, sampleLuma);
+    }
+    /////// early skip after top right  /////
+    if ((mask & uRejectionMasks[1]) == uRejectionMasks[1])
+    {
+        return false;
+    }
+
+    /////// luma at position 6  /////
+    idx = 6;
+    sampleLuma = DilatedMotionDepthLuma[pos + int2(-1, 1)].w;
+    difference = max(sampleLuma, fNucleus) / min(sampleLuma, fNucleus);
+    if (difference > 0 && (difference < similar_threshold))
+    {
+        mask |= SETBIT(idx);
+    }
+    else
+    {
+        dissimilarLumaMin = min(dissimilarLumaMin, sampleLuma);
+        dissimilarLumaMax = max(dissimilarLumaMax, sampleLuma);
+    }
+    ///////bottom left & ridge /////
+    bool isRidge = (fNucleus > dissimilarLumaMax) || (fNucleus < dissimilarLumaMin);
+    if (!isRidge || ((mask & uRejectionMasks[2]) == uRejectionMasks[2]))
+    {
+        return false;
+    }
+
+    return true;
+}
+
+float LoadDilatedDepth(uint2 iPxInput)
+{
+    return DilatedMotionDepthLuma[iPxInput].z;
+}
+
+CRY_WAVE_32
+[numthreads(8, 8, 1)]
+void SGSR2ActivateCS(uint2 DisThreadID : SV_DispatchThreadID)
+{
+    float2 ViewportUV = (float2(DisThreadID) + 0.5f) * params.RenderSizeInverse;
+
+    float3 motionDepth = DilatedMotionDepthLuma[DisThreadID].xyz; // dilated_motion dilated_depth
+    float2 motion = motionDepth.xy;
+    float depth = motionDepth.z;
+
+    float2 motionClamped = motion * float(length(motion * params.DisplaySize) > 0.01f);
+    float2 PrevUV;
+    PrevUV.x = motionClamped.x + ViewportUV.x;
+    PrevUV.y = motionClamped.y + ViewportUV.y;
+
+    float fCurrentDepthViewSpace = abs(ConvertFromDeviceDepthToViewSpace(LoadDilatedDepth(DisThreadID)));
+    float fDepthClip = ComputeDepthClip(PrevUV, fCurrentDepthViewSpace);
+
+    half fMotionDivergence = ComputeMotionDivergence(DisThreadID);
+    float fTemporalMotionDivergence = ComputeTemporalMotionDivergence(DisThreadID);
+    float fDepthDivergence = ComputeDepthDivergence(DisThreadID);
+    fTemporalMotionDivergence = saturate(fTemporalMotionDivergence - fDepthDivergence);
+
+    float2 fOutput;
+    fOutput.x = fDepthClip;
+    fOutput.y = max(fMotionDivergence, fTemporalMotionDivergence);
+
+    ReactiveMask[DisThreadID] = half2(fOutput);
+
+#ifdef GSR_OPTION_PIXEL_LOCK
+    if (ComputeThinFeatureConfidence(DisThreadID))
+    {
+        NewLocks[ComputeHrPosFromLrPos(DisThreadID, params.InputJitter)] = 2.f;
+    }
+#endif
+}

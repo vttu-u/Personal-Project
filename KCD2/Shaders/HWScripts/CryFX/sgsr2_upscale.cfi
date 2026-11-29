@@ -1,0 +1,559 @@
+// Danny Huynh [Qualcomm]: Added SGSR Upscale
+
+/*
+**
+** reference from
+Lanczos resampling, https://en.wikipedia.org/wiki/Lanczos_resampling
+YCoCg Color Space, https://en.wikipedia.org/wiki/YCoCg
+https://developer.download.nvidia.com/gameworks/events/GDC2016/msalvi_temporal_supersampling.pdf
+https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/master/src/ffx-fsr2-api/shaders/ffx_fsr2_upsample.h
+under MIT license
+*/
+
+Texture2D<half4> YCoCgLuma : register(t0);
+Texture2D<half2> ReactiveMask : register(t1);
+Texture2D<float> r_exposure : register(t2);
+Texture2D<float> r_LumaDiffMips : register(t3);
+Texture2D<half4> DilatedMotionDepthLuma : register(t4);
+Texture2D<half4> PrevHistoryOutput : register(t5);
+Texture2D<half2> PrevLockStatus : register(t6);
+
+SamplerState PointClamp : register(s0);
+SamplerState LinearClamp : register(s1);
+
+RWTexture2D<uint> ReconstructedPreviousNearestDepth : register(u0);
+RWTexture2D<half> NewLocks : register(u1);
+RWTexture2D<half4> HistoryOutput : register(u2);
+RWTexture2D<half2> LockStatus : register(u3);
+RWTexture2D<half3> UpscaledOutput : register(u4);
+
+int LumaMipLevelToUse()
+{
+    return params.LumaMipLevelToUse;
+}
+
+float LumaMipRcp()
+{
+    return params.LumaMipInverse;
+}
+
+float SampleMipLuma(float2 fUV, uint mipLevel)
+{
+    return r_LumaDiffMips.SampleLevel(LinearClamp, fUV, mipLevel);
+}
+
+float GetShadingChangeLuma(float2 fUvCoord)
+{
+    const float fShadingChangeLuma = float(exp(SampleMipLuma(fUvCoord, LumaMipLevelToUse()) * float(LumaMipRcp())));
+    return fShadingChangeLuma;
+}
+
+struct FetchedBicubicSamples
+{
+    float4 fColor00;
+    float4 fColor10;
+    float4 fColor20;
+
+    float4 fColor01;
+    float4 fColor11;
+    float4 fColor21;
+
+    float4 fColor02;
+    float4 fColor12;
+    float4 fColor22;
+
+#ifdef GSR_OPTION_ENABLE_4x4_LANCZOS
+    float4 fColor30;
+    float4 fColor31;
+    float4 fColor32;
+
+    float4 fColor03;
+    float4 fColor13;
+    float4 fColor23;
+    float4 fColor33;
+#endif
+};
+
+half Lanczos2ApproxSqNoClamp(half x2)
+{
+    half a = (2.0f / 5.0f) * x2 - 1;
+    half b = (1.0f / 4.0f) * x2 - 1;
+    return ((25.0f / 16.0f) * a * a - (25.0f / 16.0f - 1)) * (b * b);
+}
+
+half FastLanczosNew(half x2)
+{
+    x2 = min(x2, 4.0f);
+    return Lanczos2ApproxSqNoClamp(x2);
+}
+
+half FastLanczos(half x2)
+{
+    half a = (2.0f / 5.0f) * x2 - 1.0f;
+    half b = (1.0f / 4.0f) * x2 - 1.0f;
+    return ((25.0f / 16.0f) * a * a - (9.0f / 16.0f)) * (b * b);
+}
+
+float Lanczos2(float x)
+{
+    // Approx using Sq func so use x^2
+    return FastLanczosNew(x*x);
+}
+
+float4 Lanczos2(float4 fColor0, float4 fColor1, float4 fColor2, float4 fColor3, float t)
+{
+    float fWeight0 = Lanczos2(-1.f - t);
+    float fWeight1 = Lanczos2(-0.f - t);
+    float fWeight2 = Lanczos2(+1.f - t);
+
+#ifdef GSR_OPTION_ENABLE_4x4_LANCZOS
+    float fWeight3 = Lanczos2(+2.f - t);
+    // 4x4 region had about a ~0.6ms increase in execution time
+    // But gave the cleanest result with little blurriness during motion
+    return (fWeight0 * fColor0 + fWeight1 * fColor1 + fWeight2 * fColor2 + fWeight3 * fColor3) / (fWeight0 + fWeight1 + fWeight2 + fWeight3);
+#else
+    // 3x3 region instead of 4x4
+    // better than original that bilinearly samples history, but still slightly blurry
+    // measure about a ~0.2ms (0.974ms -> 1.15ms) increase in execution time
+    return (fWeight0 * fColor0 + fWeight1 * fColor1 + fWeight2 * fColor2) / (fWeight0 + fWeight1 + fWeight2);
+#endif
+}
+
+float4 Lanczos2(FetchedBicubicSamples Samples, float2 fPxFrac)
+{
+#ifdef GSR_OPTION_ENABLE_4x4_LANCZOS
+    float4 fColorX0 = Lanczos2(Samples.fColor00, Samples.fColor10, Samples.fColor20, Samples.fColor30, fPxFrac.x);
+    float4 fColorX1 = Lanczos2(Samples.fColor01, Samples.fColor11, Samples.fColor21, Samples.fColor31, fPxFrac.x);
+    float4 fColorX2 = Lanczos2(Samples.fColor02, Samples.fColor12, Samples.fColor22, Samples.fColor32, fPxFrac.x);
+    float4 fColorX3 = Lanczos2(Samples.fColor03, Samples.fColor13, Samples.fColor23, Samples.fColor33, fPxFrac.x);
+#else
+    float4 fColorX0 = Lanczos2(Samples.fColor00, Samples.fColor10, Samples.fColor20, 0, fPxFrac.x);
+    float4 fColorX1 = Lanczos2(Samples.fColor01, Samples.fColor11, Samples.fColor21, 0, fPxFrac.x);
+    float4 fColorX2 = Lanczos2(Samples.fColor02, Samples.fColor12, Samples.fColor22, 0, fPxFrac.x);
+    float4 fColorX3 = 0;
+#endif
+    float4 fColorXY = Lanczos2(fColorX0, fColorX1, fColorX2, fColorX3, fPxFrac.y);
+
+    const int iDeringingSampleCount = 4;
+    const float4 fDeringingSamples[4] = {
+        Samples.fColor11,
+        Samples.fColor21,
+        Samples.fColor12,
+        Samples.fColor22,
+    };
+
+#ifdef GSR_OPTION_ENABLE_DERINGING
+    float4 fDeringingMin = fDeringingSamples[0];
+    float4 fDeringingMax = fDeringingSamples[0];
+
+    [unroll]
+    for (int iSampleIndex = 1; iSampleIndex < iDeringingSampleCount; ++iSampleIndex) {
+
+        fDeringingMin = min(fDeringingMin, fDeringingSamples[iSampleIndex]);
+        fDeringingMax = max(fDeringingMax, fDeringingSamples[iSampleIndex]);
+    }
+
+    fColorXY = clamp(fColorXY, fDeringingMin, fDeringingMax);
+#endif
+
+    return fColorXY;
+}
+
+int2 ClampCoord(int2 iPxSample, int2 iPxOffset, int2 iTextureSize)
+{
+    int2 result = iPxSample + iPxOffset;
+    result.x = (iPxOffset.x < 0) ? max(result.x, 0) : result.x;
+    result.x = (iPxOffset.x > 0) ? min(result.x, iTextureSize.x - 1) : result.x;
+    result.y = (iPxOffset.y < 0) ? max(result.y, 0) : result.y;
+    result.y = (iPxOffset.y > 0) ? min(result.y, iTextureSize.y - 1) : result.y;
+    return result;
+}
+
+FetchedBicubicSamples FetchHistorySamples(int2 iPxSample, int2 iTextureSize) {
+
+    FetchedBicubicSamples Samples;
+
+#ifdef GSR_OPTION_USE_GATHER
+    // Gather upper 2x2 and fetch the rest of the 3x3 region
+    float2 fUVMiddle = float2(iPxSample) / float2(iTextureSize);
+    // 00 (-1, -1) 10(+0, -1)
+    // 01 (-1, +0) 11(+0, +0)
+    float4 fRed         = PrevHistoryOutput.GatherRed  (PointClamp, fUVMiddle);
+    float4 fGreen       = PrevHistoryOutput.GatherGreen(PointClamp, fUVMiddle);
+    float4 fBlue        = PrevHistoryOutput.GatherBlue (PointClamp, fUVMiddle);
+    // Cant set alpha to 1 as it represents reactivity
+    float4 fReactivity  = PrevHistoryOutput.GatherAlpha(PointClamp, fUVMiddle);
+
+    Samples.fColor00 = float4(fRed.w, fGreen.w, fBlue.w, fReactivity.w);
+    Samples.fColor10 = float4(fRed.z, fGreen.z, fBlue.z, fReactivity.z);
+    Samples.fColor01 = float4(fRed.x, fGreen.x, fBlue.x, fReactivity.x);
+    Samples.fColor11 = float4(fRed.y, fGreen.y, fBlue.y, fReactivity.y);
+#else
+    Samples.fColor00 = PrevHistoryOutput[ClampCoord(iPxSample, int2(-1, -1), iTextureSize)];
+    Samples.fColor10 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+0, -1), iTextureSize)];
+    Samples.fColor01 = PrevHistoryOutput[ClampCoord(iPxSample, int2(-1, +0), iTextureSize)];
+    Samples.fColor11 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+0, +0), iTextureSize)];
+#endif
+
+    Samples.fColor20 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+1, -1), iTextureSize)];
+    Samples.fColor21 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+1, +0), iTextureSize)];
+    Samples.fColor02 = PrevHistoryOutput[ClampCoord(iPxSample, int2(-1, +1), iTextureSize)];
+    Samples.fColor12 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+0, +1), iTextureSize)];
+    Samples.fColor22 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+1, +1), iTextureSize)];
+
+#ifdef GSR_OPTION_ENABLE_4x4_LANCZOS
+    Samples.fColor30 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+2, -1), iTextureSize)];
+    Samples.fColor31 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+2, +0), iTextureSize)];
+    Samples.fColor32 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+2, +1), iTextureSize)];
+
+    Samples.fColor03 = PrevHistoryOutput[ClampCoord(iPxSample, int2(-1, +2), iTextureSize)];
+    Samples.fColor13 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+0, +2), iTextureSize)];
+    Samples.fColor23 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+1, +2), iTextureSize)];
+    Samples.fColor33 = PrevHistoryOutput[ClampCoord(iPxSample, int2(+2, +2), iTextureSize)];
+#endif
+
+    return Samples;
+}
+
+float4 HistorySample(float2 fUvSample, int2 iTextureSize)
+{
+    float2 fPxSample = fUvSample * float2(iTextureSize) - float2(0.5f, 0.5f);
+    int2 iPxSample = int2(floor(fPxSample));
+    iPxSample.x = max(0, min(iPxSample.x, iTextureSize.x - 1));
+    iPxSample.y = max(0, min(iPxSample.y, iTextureSize.y - 1));
+    float2 fPxFrac = frac(fPxSample);
+    float4 fColorXY = Lanczos2(FetchHistorySamples(iPxSample, iTextureSize), fPxFrac);
+    return fColorXY;
+}
+
+
+half3 ComputeBaseAccumutationWeight(half fThisFrameReactive, half fDepthClipFactor, bool bIsExistingSample, bool bInMotionLastFrame, half fUpsampledWeight, half fHrVelocity, half fLuminanceDiff)
+{
+    half fBaseAccumulation = half(bIsExistingSample) * (1.0 - fThisFrameReactive) * (1.0 - fDepthClipFactor);
+    fBaseAccumulation = min(fBaseAccumulation, lerp(fBaseAccumulation, fUpsampledWeight * 10.0f, max(half(bInMotionLastFrame), saturate(fHrVelocity * 10.0))));
+    fBaseAccumulation = min(fBaseAccumulation, lerp(fBaseAccumulation, fUpsampledWeight, saturate(fHrVelocity / 20.0)));
+
+    half normalizedMinimum = 4.0/12.0;
+    float fLuminanceDiffMaxAccumulationWeight = saturate(max(normalizedMinimum, 1.0 - fLuminanceDiff));
+
+    return fBaseAccumulation.xxx;
+}
+
+half ComputeTemporalReactiveFactor(half fTemporalReactiveFactor, half fDepthClipFactor, half fHrVelocity, bool bIsNewSample)
+{
+    const half normalizedMinimum = 4.0/12.0;
+
+    half fNewFactor = min(0.99, fTemporalReactiveFactor);
+    fNewFactor = max(fNewFactor, lerp(fNewFactor, 0.4, saturate(fHrVelocity)));
+    fNewFactor = max(fNewFactor * fNewFactor, max(fDepthClipFactor * 0.1, 0.0));
+    fNewFactor = bIsNewSample ? 1.0 : fNewFactor;
+
+    if (saturate(fHrVelocity * 10.0f) >= 1.0f)
+    {
+        fNewFactor = max(1e-03f, fNewFactor) * -1.0f;
+    }
+    return fNewFactor;
+}
+
+void StoreNewLocks(uint2 iPxPos, half newLock)
+{
+    NewLocks[iPxPos] = newLock;
+}
+
+half MinDividedByMax(const half v0, const half v1)
+{
+    const half m = max(v0, v1);
+    return m != 0 ? min(v0, v1) / m : 0;
+}
+
+bool ReprojectHistoryLockStatus(float2 fReprojectedHrUv, int2 iPxHrPos, inout half2 fReprojectedLockStatus)
+{
+    const half fNewLockIntensity = NewLocks[iPxHrPos];
+    bool bNewLock = fNewLockIntensity > 1.999 || fNewLockIntensity < 0.0;
+    fReprojectedLockStatus = PrevLockStatus.SampleLevel(LinearClamp, fReprojectedHrUv, 0).xy;
+    return bNewLock;
+}
+
+void UpdateLockStatus(half fDepthClipFactor, half fAccumulationMask,
+    inout half fReactiveFactor, bool bNewLock,
+    inout half2 fLockStatus,
+    out half fLockContributionThisFrame,
+    inout half fLuminanceDiff,
+    in half fShadingChangeLuma)
+{
+    if (bNewLock)
+    {
+        fLockStatus[0] = (fLockStatus[0] != 0.0f) ? 2.0f : 1.0f;
+    }
+
+    // [QCOM] Kill locks based on shading change luma output from luma-pyramid
+    fLockStatus[1] = (fLockStatus[1] == 0.0) ? fShadingChangeLuma : fLockStatus[1];
+    float prevShadingChangeLuma = fLockStatus[1];
+    fLockStatus[1] = lerp(fLockStatus[1], fShadingChangeLuma, 0.5f);
+    fLuminanceDiff = 1.0 - MinDividedByMax(prevShadingChangeLuma, fShadingChangeLuma);
+
+    fLockStatus[0] *= half(fLuminanceDiff < 0.2f);
+    fLockStatus[0] *= (1.0f - fAccumulationMask);
+    fLockStatus[0] *= half(fDepthClipFactor < 0.1f);
+    fLockStatus[0] *= (1.0f - fReactiveFactor);
+
+    // Compute this frame lock contribution
+    const half fLifetimeContribution = saturate(fLockStatus[0] - 1.0f);
+    // [QCOM] reduce weight of the lock contribution
+    // to help mitigate map menu ghosting, while retaining much of locks
+    fLockContributionThisFrame = saturate(saturate(fLifetimeContribution * 0.8));
+}
+
+void FinalizeLockStatus(float2 fHrUv, half2 fMotionVector, int2 iPxHrPos, half2 fLockStatus, half fUpsampledWeight, half fReactiveShadingChange)
+{
+    half2 fEstimatedUvNextFrame = fHrUv - fMotionVector;
+    if (IsUvInside(fEstimatedUvNextFrame) == false)
+    {
+        fLockStatus[0] = 0;
+    }
+    else
+    {
+        // Decrease lock lifetime
+#ifdef GSR_OPTION_APPLY_5SAMPLE
+        half fUpsampleLanczosWeightScale = 1.0f / 5.0f;
+#else
+        half fUpsampleLanczosWeightScale = 1.0f / 9.0f;
+#endif
+        float fLifetimeDecreaseFactor = max(0.0, saturate(fReactiveShadingChange));
+        const float fLockMax = 2.0f;
+        fLockStatus[0] = max(0.0f, fLockStatus[0] - fLifetimeDecreaseFactor * fLockMax);
+
+        half fAverageLanczosWeightPerFrame = 0.74f * fUpsampleLanczosWeightScale; // Average lanczos weight for jitter accumulated samples
+        const half fLifetimeDecreaseLanczosMax = params.JitterSeqLength * half(fAverageLanczosWeightPerFrame);
+        const half fLifetimeDecrease = half(fUpsampledWeight / fLifetimeDecreaseLanczosMax);
+        fLockStatus[0] = max(half(0.0), fLockStatus[0] - fLifetimeDecrease);
+    }
+    LockStatus[iPxHrPos] = fLockStatus;
+}
+
+CRY_WAVE_32
+[numthreads(8, 8, 1)]
+void SGSR2UpscaleCS(uint2 DisThreadID : SV_DispatchThreadID)
+{
+    float2 Hruv = (DisThreadID + 0.5f) * params.DisplaySizeInverse;
+    float2 Jitteruv;
+    float2 InputJitter = params.InputJitter;
+    Jitteruv.x = clamp(Hruv.x + InputJitter.x * params.RenderSizeInverse.x, 0.0f, 1.0f);
+    Jitteruv.y = clamp(Hruv.y + InputJitter.y * params.RenderSizeInverse.y, 0.0f, 1.0f);
+
+    int2 InputPos = Jitteruv * params.RenderSize;
+
+    half2 Motion = DilatedMotionDepthLuma.SampleLevel(LinearClamp, Hruv, 0).xy;
+    half2 fReactiveMasks = ReactiveMask.SampleLevel(LinearClamp, Jitteruv, 0).xy;
+
+    float2 PrevUV;
+
+    PrevUV.x = clamp(Motion.x + Hruv.x, 0.0f, 1.0f);
+    PrevUV.y = clamp(Motion.y + Hruv.y, 0.0f, 1.0f);
+
+    half fDepthClipFactor = fReactiveMasks.x;
+    half fAccumulationMask = fReactiveMasks.y;
+    // [QCOM] unused at the moment, to investigate for ways to alleviate ghosting in map menu
+    half fReactiveShadingChange = 0.0;
+    half fHrVelocity = length(Motion * params.DisplaySize);
+    half fLumaStabilityFactor = 0.0;
+
+    half4 History = half4(0.0, 0.0, 0.0, 0.0);
+
+    half fTemporalReactiveFactor = 0.0;
+    bool bInMotionLastFrame = false;
+    bool bIsExistingSample = IsUvInside(PrevUV);
+    bool bIsResetFrame = (params.ValidReset > FLT_EPSILON);
+    bool bIsNewSample = (!bIsExistingSample || bIsResetFrame);
+
+    half2 fReprojectedLockStatus = 0.0;
+    bool bNewLock = false;
+    if (bIsExistingSample && !bIsResetFrame)
+    {
+        // Bilinearly sample history, most performant but worst in terms of blurriness
+#ifdef GSR_OPTION_BILINEAR_HISTORY
+        History = PrevHistoryOutput.SampleLevel(LinearClamp, PrevUV, 0);
+#else
+        // 3x3 Lanczos weighted history sample to alleviate blurriness during motion
+        History = HistorySample(PrevUV, params.DisplaySize);
+#endif
+
+        fTemporalReactiveFactor = saturate(abs(History.w));
+        bInMotionLastFrame = (History.w < 0.0f);
+#ifdef GSR_OPTION_PIXEL_LOCK
+        bNewLock = ReprojectHistoryLockStatus(PrevUV, int2(DisThreadID), fReprojectedLockStatus);
+#endif
+    }
+    half fThisFrameReactiveFactor = max(0.0, fTemporalReactiveFactor);
+
+    History.xyz = PrepareRgb(History.xyz, params.PreExposure);
+
+    History.rgb *= Exposure();
+
+    History.rgb = Tonemap(History.rgb);
+
+    History.rgb = RGBToYCoCg(History.rgb);
+
+    half3 HistoryColor = History.xyz;
+
+    half fLockContributionThisFrame = 0.0;
+    half fLuminanceDiff = 0.0;
+#ifdef GSR_OPTION_PIXEL_LOCK
+    half curLuma = YCoCgLuma[InputPos].x;
+    half prevLuma = History.x;
+    half maxLuma = max(curLuma, prevLuma);
+
+    float fShadingChangeLuma = GetShadingChangeLuma(Jitteruv);
+
+    UpdateLockStatus(fDepthClipFactor, fAccumulationMask, fThisFrameReactiveFactor, bNewLock, fReprojectedLockStatus, fLockContributionThisFrame, fLuminanceDiff, fShadingChangeLuma);
+#endif
+
+    /////upsample and compute box
+    half fKernelReactiveFactor = max(fThisFrameReactiveFactor, half(bIsNewSample));
+    half fKernelWeight = 1.0 + (params.DisplaySize.x / params.RenderSize.x - 1.0) * 1.0;
+    half fKernelBiasMax = max(1.99, fKernelWeight) * (1.0 - fKernelReactiveFactor);
+    half fKernelBiasMin = max(1.0, (1.0 + fKernelBiasMax) * 0.3f);
+    half fKernelBiasFactor = max(0.0, max(0.25 * fDepthClipFactor, fKernelReactiveFactor));
+    half fKernelBias = lerp(fKernelBiasMax, fKernelBiasMin, fKernelBiasFactor);
+
+    half4 UpsampledColorAndWeight = half4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    half curvebias = lerp(-2.0f, -3.0f, saturate(fHrVelocity * 0.02f));
+
+    half3 rectboxcenter = half3(0.0f, 0.0f, 0.0f);
+    half3 rectboxvar = half3(0.0f, 0.0f, 0.0f);
+    half rectboxweight = 0.0f;
+
+    float2 srcpos = InputPos + float2(0.5f, 0.5f) - params.InputJitter;
+    float2 srcOutputPos = Hruv * params.RenderSize;
+
+    float2 srcpos_srcOutputPos = srcpos - srcOutputPos;
+
+    half3 rectboxmin = half3(FLT_FP16_MAX, FLT_FP16_MAX, FLT_FP16_MAX);
+    half3 rectboxmax = half3(0.0, 0.0, 0.0);
+#ifdef GSR_OPTION_FIVE_SAMPLE_USE
+    const int2 sampleOffset[5] = {
+        int2(1, 0),
+        int2(-1, 0),
+        int2(0, 0),
+        int2(0, 1),
+        int2(0, -1),
+    };
+    const int sampleNums = 5;
+#else
+    const int2 sampleOffset[9] = {
+        int2(1, 0),
+        int2(-1, 0),
+        int2(0, 0),
+        int2(0, 1),
+        int2(0, -1),
+        int2(1, 1),
+        int2(-1, -1),
+        int2(1, -1),
+        int2(-1, 1),
+
+    };
+    const int sampleNums = 9;
+#endif
+    [unroll] for (int i = 0; i < sampleNums; i++)
+    {
+        int2 offset = sampleOffset[i];
+        half3 samplecolor = YCoCgLuma[ClampLoad(InputPos, offset, params.RenderSize)].xyz;
+
+        half2 baseoffset = (srcpos_srcOutputPos + half2(offset)) * fKernelBias;
+        half baseoffset_dot = dot(baseoffset, baseoffset);
+        half base = clamp(baseoffset_dot, 0.0f, 4.0f);
+
+        half weight = FastLanczos(base) * half(all((InputPos + offset) < params.RenderSize));
+
+        UpsampledColorAndWeight += half4(samplecolor * weight, weight);
+        half boxweight = exp(baseoffset_dot * curvebias);
+        rectboxmin = min(rectboxmin, samplecolor);
+        rectboxmax = max(rectboxmax, samplecolor);
+        half3 wsample = samplecolor * boxweight;
+        rectboxcenter += wsample;
+        rectboxvar += (samplecolor * wsample);
+        rectboxweight += boxweight;
+    }
+
+    half fBoxCenterWeight = abs(rectboxweight) > 0.001 ? rectboxweight : 1.0f;
+    rectboxweight = 1.0 / fBoxCenterWeight;
+    rectboxcenter *= rectboxweight;
+    rectboxvar *= rectboxweight;
+
+    rectboxvar = sqrt(abs(rectboxvar - rectboxcenter * rectboxcenter));
+
+    UpsampledColorAndWeight.w *= half(UpsampledColorAndWeight.w > 0.001);
+    if (UpsampledColorAndWeight.w > 0.001)
+    {
+        UpsampledColorAndWeight.xyz = UpsampledColorAndWeight.xyz / UpsampledColorAndWeight.w;
+        UpsampledColorAndWeight.w = UpsampledColorAndWeight.w * (1.0f / half(sampleNums));
+        UpsampledColorAndWeight.xyz = clamp(UpsampledColorAndWeight.xyz, rectboxmin, rectboxmax);
+    }
+
+    half3 fAccumulation = ComputeBaseAccumutationWeight(fThisFrameReactiveFactor, fDepthClipFactor, bIsExistingSample, bInMotionLastFrame, UpsampledColorAndWeight.w, fHrVelocity, fLuminanceDiff);
+    half BaseAccumulation = fAccumulation.x;
+    if (bIsNewSample)
+    {
+        HistoryColor = YCoCgToRGB(UpsampledColorAndWeight.xyz);
+    }
+    else
+    {
+        // Rectify history
+        half fScaleFactorInfluence = min(20.0, pow((1.0 / length((params.RenderSize.x / params.DisplaySize.x) * (params.RenderSize.y / params.DisplaySize.y))), 3.0));
+        half fVelocityFactor = saturate(fHrVelocity * 0.05f);
+        half boxscale = max(fDepthClipFactor, max(fAccumulationMask, max(fVelocityFactor, fReactiveShadingChange)));
+        half boxsize = lerp(fScaleFactorInfluence, 1.0f, boxscale);
+
+        half3 sboxvar = rectboxvar * boxsize;
+        half3 boxmin = rectboxcenter - sboxvar;
+        half3 boxmax = rectboxcenter + sboxvar;
+        rectboxmax = min(rectboxmax, boxmax);
+        rectboxmin = max(rectboxmin, boxmin);
+        half3 clampedHistoryColor = clamp(HistoryColor, rectboxmin, rectboxmax);
+
+        half fLumaInstabilityFactor = 0.0f;
+        half lerpcontribution = 0.0f;
+        if (any(rectboxmin > HistoryColor) || any(HistoryColor > rectboxmax))
+        {
+            // From FSR2, helped with stabilizing flickering artifacts (e.g. puddle reflection flicker)
+            float3 clippedHistoryToBoxCenter = abs(clampedHistoryColor - rectboxcenter);
+            float3 historyToBoxCenter = abs(HistoryColor.rgb - rectboxcenter);
+            float3 HistoryColorWeight;
+            HistoryColorWeight.x = historyToBoxCenter.x > float(0.0) ? clippedHistoryToBoxCenter.x / historyToBoxCenter.x : float(0.0f);
+            HistoryColorWeight.y = historyToBoxCenter.y > float(0.0) ? clippedHistoryToBoxCenter.y / historyToBoxCenter.y : float(0.0f);
+            HistoryColorWeight.z = historyToBoxCenter.z > float(0.0) ? clippedHistoryToBoxCenter.z / historyToBoxCenter.z : float(0.0f);
+            float3 fHistoryContribution = HistoryColorWeight;
+            fHistoryContribution += max(fLockContributionThisFrame, fLumaStabilityFactor).xxx;
+            fHistoryContribution *= ((1.0f- fDepthClipFactor) * (1.0f-fDepthClipFactor));
+            HistoryColor = lerp(clampedHistoryColor, HistoryColor, saturate(fHistoryContribution));
+            half3 fAccumulationMin = min(fAccumulation, half3(0.1h, 0.1h, 0.1h));
+            fAccumulation = lerp(fAccumulationMin, fAccumulation, saturate(fHistoryContribution));
+        }
+
+        // blend color
+        fAccumulation = max(half3(1e-03f, 1e-03f, 1e-03f), fAccumulation + UpsampledColorAndWeight.www);
+
+        half3 fAlpha = UpsampledColorAndWeight.www / fAccumulation;
+        HistoryColor = lerp(HistoryColor, UpsampledColorAndWeight.xyz, fAlpha);
+
+        HistoryColor = YCoCgToRGB(HistoryColor);
+    }
+
+    HistoryColor = InverseTonemap(HistoryColor);
+
+    HistoryColor /= Exposure();
+
+    HistoryColor = UnprepareRgb(HistoryColor, params.PreExposure);
+#ifdef GSR_OPTION_PIXEL_LOCK
+    FinalizeLockStatus(PrevUV, Motion, int2(DisThreadID), fReprojectedLockStatus, UpsampledColorAndWeight.w, fReactiveShadingChange);
+#endif
+    fTemporalReactiveFactor = ComputeTemporalReactiveFactor(fThisFrameReactiveFactor, fDepthClipFactor, fHrVelocity, bIsNewSample);
+
+    HistoryOutput[DisThreadID] = half4(HistoryColor, fTemporalReactiveFactor);
+    UpscaledOutput[DisThreadID] = HistoryColor;
+
+    // Clear resources for next frame
+    StoreNewLocks(DisThreadID, 0.0f);
+    ReconstructedPreviousNearestDepth[DisThreadID] = 0;
+}

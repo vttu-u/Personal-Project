@@ -1,0 +1,21 @@
+// Danny Huynh [Qualcomm]: Added SGSR Convert
+
+float Script : STANDARDSGLOBAL
+<
+  string Script =
+           "NoPreview;"
+           "LocalConstants;"
+           "ShaderDrawType = Custom;"
+           "ShaderType = PostProcess;"
+>;
+
+#include "sgsr2_common.cfi"
+#include "sgsr2_convert.cfi"
+
+technique Default
+{
+    pass p0
+    {
+        ComputeShader = SGSR2ConvertCS();
+    }
+}

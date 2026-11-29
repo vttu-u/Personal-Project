@@ -1,0 +1,144 @@
+// Danny Huynh [Qualcomm] Common Structs and functions used by multiple passes
+
+#define GSR_OPTION_INVERTED_DEPTH
+
+// [QCOM] Enables Texture Gather instead of fetch
+// used when finding nearest depth and for sampling history
+#define GSR_OPTION_USE_GATHER
+
+// [QCOM] Comment out to disable pixel lock
+// Improves performance but noticable flickering on thin-features,
+// may be an option for smaller resolutions/screens
+#define GSR_OPTION_PIXEL_LOCK
+
+// [QCOM] Use 5-samples instead of 9 when performing upsampling
+#define GSR_OPTION_FIVE_SAMPLE_USE
+
+// [QCOM] Sample history color bilinearly instead of with 3x3 Lanczos
+// Testing showed about a ~0.2 perf uplift vs 3x3 Lanczos but there's noticeable blurriness
+// in motion especially when viewed on larger displays
+//#define GSR_OPTION_BILINEAR_HISTORY
+
+// Enabling bilinear history define will disable the following Lanczos-related options
+#if !GSR_OPTION_BILINEAR_HISTORY
+
+    // [QCOM] Default uses 3x3 neighborhood
+    // Best in terms of reducing motion blurriness but most costly
+    // PIX timings showed ~0.4ms degradation compared to 3x3
+    //#define GSR_OPTION_ENABLE_4x4_LANCZOS
+
+    // [QCOM] Default disabled Deringing for performance
+    //#define GSR_OPTION_ENABLE_DERINGING
+
+#endif
+
+#define FLT_EPSILON 1.192092896e-07f
+#define FLT_MAX 3.402823466e+38f
+#define FLT_FP16_MIN  6.10e-05f
+#define FLT_FP16_MAX  65504.0f
+
+cbuffer CBParams : register(b0)
+{
+    struct
+    {
+        uint2                RenderSize;
+        uint2                DisplaySize;
+
+        float2               RenderSizeInverse;
+        float2               DisplaySizeInverse;
+
+        float2               InputJitter;
+        float                JitterSeqLength;
+        float                Sharpness;
+
+        float4               DeviceToViewDepth;
+
+        float                PreExposure;
+        float                cameraFovAngleHor;
+        float                DeltaTime;
+        float                LumaMipInverse;
+
+        uint                 LumaMipLevelToUse;
+        uint                 ValidReset;
+        uint2                Padding;
+    } params;
+}
+
+half Exposure()
+{
+    half exposure = r_exposure[uint2(0, 0)].x;
+
+    if (exposure == 0.0f) {
+        exposure = 1.0f;
+    }
+
+    return exposure;
+}
+
+// Functions related to color space conversion
+half3 Tonemap(half3 fRgb){
+    return fRgb / (max(max(0.0,fRgb.r),max(fRgb.g,fRgb.b))+1.0).xxx;
+}
+
+half3 InverseTonemap(half3 fRgb){
+    return fRgb/max(1.0/65504.0,1.0-max(fRgb.r,max(fRgb.g,fRgb.b))).xxx;
+}
+
+half3 RGBToYCoCg(half3 fRgb){
+    half3 fYCoCg;
+
+    fYCoCg = half3(
+        0.25f * fRgb.r + 0.5f * fRgb.g + 0.25f * fRgb.b,
+        0.5f * fRgb.r - 0.5f * fRgb.b,
+        -0.25f * fRgb.r + 0.5f * fRgb.g - 0.25f * fRgb.b);
+
+    fYCoCg.yz += half2(0.5f, 0.5f);
+
+    return fYCoCg;
+}
+
+half3 YCoCgToRGB(half3 fYCoCg){
+    half3 fRgb;
+
+    fYCoCg.yz -= half2(0.5f, 0.5f);
+
+    fRgb = half3(
+        fYCoCg.x + fYCoCg.y - fYCoCg.z,
+        fYCoCg.x + fYCoCg.z,
+        fYCoCg.x - fYCoCg.y - fYCoCg.z);
+
+    return fRgb;
+}
+
+// Functions related to coordinate calculation
+int2 ClampLoad(int2 iPxSample, int2 iPxOffset, int2 iTextureSize)
+{
+    return clamp(iPxSample + iPxOffset, int2(0,0), iTextureSize - int2(1,1));
+}
+
+float3 PrepareRgb(float3 fRgb, float fPreExposure)
+{
+    fRgb /= fPreExposure;
+    fRgb = clamp(fRgb, 0.0f, FLT_FP16_MAX);
+    return fRgb;
+}
+
+float3 UnprepareRgb(float3 fRgb, float fPreExposure)
+{
+    fRgb *= fPreExposure;
+    return fRgb;
+}
+
+float2 ClampUv(float2 fUv, int2 iTextureSize, int2 iResourceSize)
+{
+    const float2 fSampleLocation = fUv * iTextureSize;
+    const float2 fClampedLocation = max(float2(0.5f, 0.5f), min(fSampleLocation, float2(iTextureSize) - float2(0.5f, 0.5f)));
+    const float2 fClampedUv = fClampedLocation / float2(iResourceSize);
+
+    return fClampedUv;
+}
+
+bool IsUvInside(float2 fUv)
+{
+    return (fUv.x >= 0.0f && fUv.x <= 1.0f) && (fUv.y >= 0.0f && fUv.y <= 1.0f);
+}

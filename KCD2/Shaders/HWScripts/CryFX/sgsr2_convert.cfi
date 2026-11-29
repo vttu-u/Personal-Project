@@ -1,0 +1,229 @@
+// Danny Huynh [Qualcomm]: Added SGSR Convert
+
+/*
+**
+** reference from
+https://github.com/GPUOpen-Effects/FidelityFX-FSR2/blob/master/src/ffx-fsr2-api/shaders/ffx_fsr2_reconstruct_dilated_velocity_and_previous_depth.h
+https://github.com/GPUOpen-Effects/FidelityFX-FSR/blob/master/ffx-fsr/ffx_fsr1.h
+https://gpuopen.com/fidelityfx-superresolution-2/
+under MIT license
+*/
+
+Texture2D<float4> InputColor : register(t0);
+Texture2D<float>  InputDepth : register(t1);
+Texture2D<half2>  InputVelocity : register(t2);
+Texture2D<float2> r_exposure : register(t3);
+
+RWTexture2D<half4> YCoCgLuma : register(u0);
+RWTexture2D<half4> DilatedMotionDepthLuma : register(u1);
+RWTexture2D<uint> ReconstructedPreviousNearestDepth : register(u2);
+
+SamplerState PointClamp : register(s0);
+
+half ComputeLuma(half3 fRgb)
+{
+    half luma = dot(fRgb, half3(0.2126, 0.7152, 0.0722));
+    half percievedLuma = 0.0;
+    if (luma < 216.0f / 24389.0f)
+    {
+        percievedLuma = luma * (24389.0 / 27.0);
+    }
+    else
+    {
+        percievedLuma = pow(luma, 1.0 / 3.0) * 116.0 - 16.0;
+    }
+    return pow(percievedLuma * 0.01f, 1.0 / 6.0);
+}
+
+half3 ComputePreparedInputColor(half3 fRgb, half fPreExposure)
+{
+    half3 fPreparedRgb = PrepareRgb(max(half3(0, 0, 0), fRgb), fPreExposure);
+    fPreparedRgb *= Exposure();
+    fPreparedRgb = Tonemap(fPreparedRgb);
+    half3 fPreparedYCoCg = RGBToYCoCg(fPreparedRgb);
+
+    return fPreparedYCoCg;
+}
+
+half FindNearestDepthGather(int2 iPxPos, int2 iPxSize, out int2 fNearestDepthCoord)
+{
+    half fNearestDepth;
+    float2 fUVMiddle = float2(iPxPos) / float2(iPxSize);
+    float4 fGatherDepth = InputDepth.GatherRed(PointClamp, fUVMiddle);
+
+    const int2 iGatherOffsets[4] = {
+        int2(-1, +0), // x
+        int2(+0, +0), // y
+        int2(+0, -1), // z
+        int2(-1, -1), // w
+    };
+
+    // Start at x coordinate of gather
+    fNearestDepthCoord = iPxPos + iGatherOffsets[0];
+    fNearestDepth = fGatherDepth[0];
+
+    int iSampleIndex = 0;
+
+    // Skip x coord
+    [unroll]
+    for (iSampleIndex = 1; iSampleIndex < 4; ++iSampleIndex)
+    {
+        int2 iPos = iPxPos + iGatherOffsets[iSampleIndex];
+        if (all(iPos < iPxSize))
+        {
+            half fNdDepth = fGatherDepth[iSampleIndex];
+#ifdef GSR_OPTION_INVERTED_DEPTH
+            if (fNdDepth > fNearestDepth)
+#else
+            if (fNdDepth < fNearestDepth)
+#endif
+            {
+                fNearestDepthCoord = iPos;
+                fNearestDepth = fNdDepth;
+            }
+        }
+    }
+
+    // Fetch rest of the samples outside of 2x2 gather corner
+    const int iSampleCount = 5;
+    const int2 iSampleOffsets[iSampleCount] = {
+        int2(+1, +0),
+        int2(+0, +1),
+        int2(-1, +1),
+        int2(+1, +1),
+        int2(+1, -1),
+    };
+
+    [unroll]
+    for (iSampleIndex = 0; iSampleIndex < iSampleCount; ++iSampleIndex)
+    {
+        int2 iPos = iPxPos + iSampleOffsets[iSampleIndex];
+        if (all(iPos < iPxSize))
+        {
+            half fNdDepth = InputDepth[iPos].x;
+#ifdef GSR_OPTION_INVERTED_DEPTH
+            if (fNdDepth > fNearestDepth)
+#else
+            if (fNdDepth < fNearestDepth)
+#endif
+            {
+                fNearestDepthCoord = iPos;
+                fNearestDepth = fNdDepth;
+            }
+        }
+    }
+    return fNearestDepth;
+}
+
+half FindNearestDepth(int2 iPxPos, int2 iPxSize, out int2 fNearestDepthCoord)
+{
+    half fNearestDepth;
+    const int iSampleCount = 8;
+    const int2 iSampleOffsets[iSampleCount] = {
+        int2(+1, +0),
+        int2(+0, +1),
+        int2(+0, -1),
+        int2(-1, +0),
+        int2(-1, +1),
+        int2(+1, +1),
+        int2(-1, -1),
+        int2(+1, -1),
+    };
+
+    int iSampleIndex = 0;
+
+    fNearestDepthCoord = iPxPos;
+    fNearestDepth = InputDepth[iPxPos];
+    [unroll]
+    for (iSampleIndex = 0; iSampleIndex < iSampleCount; ++iSampleIndex)
+    {
+
+        int2 iPos = iPxPos + iSampleOffsets[iSampleIndex];
+        if (all(iPos < iPxSize))
+        {
+
+            half fNdDepth = InputDepth[iPos].x;
+        #ifdef GSR_OPTION_INVERTED_DEPTH
+            if (fNdDepth > fNearestDepth)
+        #else
+            if (fNdDepth < fNearestDepth)
+        #endif
+            {
+                fNearestDepthCoord = iPos;
+                fNearestDepth = fNdDepth;
+            }
+        }
+    }
+    return fNearestDepth;
+}
+
+void ReconstructPrevDepth(int2 iPxPos, float fDepth, float2 fMotionVector, int2 iPxDepthSize)
+{
+    float2 fUv = (iPxPos + float2(0.5,0.5)) / iPxDepthSize;
+    float2 fReprojectedUv = fUv + fMotionVector;
+
+    float2 fPxSample = (fReprojectedUv * iPxDepthSize) - float2(0.5f, 0.5f);
+    int2 iBasePos = int2(floor(fPxSample));
+    float2 fPxFrac = frac(fPxSample);
+
+    const int SAMPLES = 4;
+    int2 iOffsets[SAMPLES] = {
+        int2(0, 0),
+        int2(1, 0),
+        int2(0, 1),
+        int2(1, 1),
+    };
+
+    float fWeights[SAMPLES] = {
+        (1 - fPxFrac.x) * (1 - fPxFrac.y),
+        (fPxFrac.x) * (1 - fPxFrac.y),
+        (1 - fPxFrac.x) * (fPxFrac.y),
+        (fPxFrac.x) * (fPxFrac.y),
+    };
+
+    for (int iSampleIndex = 0; iSampleIndex < SAMPLES; ++iSampleIndex)
+    {
+        const int2 iOffset = iOffsets[iSampleIndex];
+        float fWeight = fWeights[iSampleIndex];
+
+        if (fWeight > 0.05f)
+        {
+            int2 iStorePos = iBasePos + iOffset;
+            if (all(iStorePos < iPxDepthSize))
+            {
+                uint uDepth = asuint(fDepth);
+#ifdef GSR_OPTION_INVERTED_DEPTH
+                InterlockedMax(ReconstructedPreviousNearestDepth[iStorePos], uDepth);
+#else
+                InterlockedMin(ReconstructedPreviousNearestDepth[iStorePos], uDepth);
+#endif
+            }
+        }
+    }
+}
+
+CRY_WAVE_32
+[numthreads(8, 8, 1)]
+void SGSR2ConvertCS(uint2 DisThreadID : SV_DispatchThreadID)
+{
+    int2 fNearestDepthCoord;
+#ifdef GSR_OPTION_USE_GATHER
+    float NearestZ = FindNearestDepthGather(DisThreadID, params.RenderSize, fNearestDepthCoord);
+#else
+    float NearestZ = FindNearestDepth(DisThreadID, params.RenderSize, fNearestDepthCoord);
+#endif
+
+    float2 motion = InputVelocity[fNearestDepthCoord].xy;
+
+    half3 ColorPostAlpha = InputColor[DisThreadID].xyz;
+
+    half3 ycocg = ComputePreparedInputColor(ColorPostAlpha, params.PreExposure).xyz;
+    YCoCgLuma[DisThreadID] = half4(ycocg, 0.0);
+    half3 fPreparedRgb = max(half3(0, 0, 0), ColorPostAlpha) / params.PreExposure;
+    half fLuma = ComputeLuma(fPreparedRgb);
+    DilatedMotionDepthLuma[DisThreadID] = half4(motion, NearestZ, fLuma);
+
+    // [QCOM] use reconstructed prev depth for depth clip:
+    // Potential optimization from using current and prev depth comparison was too reactive
+    ReconstructPrevDepth(DisThreadID, NearestZ, motion, params.RenderSize);
+}

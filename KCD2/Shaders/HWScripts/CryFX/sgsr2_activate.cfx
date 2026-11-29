@@ -1,0 +1,21 @@
+// Danny Huynh [Qualcomm]: Added SGSR Activate
+
+float Script : STANDARDSGLOBAL
+<
+  string Script =
+           "NoPreview;"
+           "LocalConstants;"
+           "ShaderDrawType = Custom;"
+           "ShaderType = PostProcess;"
+>;
+
+#include "sgsr2_common.cfi"
+#include "sgsr2_activate.cfi"
+
+technique Default
+{
+    pass p0
+    {
+        ComputeShader = SGSR2ActivateCS();
+    }
+}
