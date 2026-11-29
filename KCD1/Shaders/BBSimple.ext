@@ -1,0 +1,22 @@
+////////////////////////////////////////////////////////////////////////////
+//
+//  Crytek Engine Source File.
+//  Shader extension
+// -------------------------------------------------------------------------
+//  File name:   BBSimple.ext
+//  Version:     v1.00
+//  Created:     03/09/2012 by Boris Zapotocky
+// -------------------------------------------------------------------------
+//  History:
+//
+////////////////////////////////////////////////////////////////////////////
+
+Version (1.00)
+
+Property
+{
+	Name = %BB_ZROTATION
+	Mask = 0x40
+	Property    (Billboard Z)
+	Description (Billboard rotation around Z axis)
+}
