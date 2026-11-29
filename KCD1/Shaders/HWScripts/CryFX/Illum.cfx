@@ -1,0 +1,1688 @@
+// CRYENGINE Source Code File
+// Copyright 2001-2015 Crytek GmbH. All rights reserved.
+
+#include "Common.cfi"
+#include "IllumValidations.cfi"
+
+// Shader global descriptions
+float Script : STANDARDSGLOBAL
+<
+  string Script =        
+           "Public;"
+#if %DECAL
+           "Decal;"
+#endif     
+#if %VERTCOLORS && !%SNDUVS && !%BILLBOARD_ATLAS
+           "VertexColors"
+#endif
+#if ENABLE_TESSELLATION
+					 "HWTessellation;"
+#endif
+           "SupportsDeferredShading;"
+					 "SupportsFullDeferredShading;"
+           "SupportsAttrInstancing;"
+           "ShaderDrawType = Light;"
+           "ShaderType = General;"
+>;
+
+#if %BLEND_WITH_TERRAIN
+float4 BaseTCMatrix    : PB_TerrainBaseMatrix;
+float4 OutdoorAOVertInfo = { PB_ObjVal[0], PB_ObjVal[1], PB_ObjVal[2], PB_ObjVal[3] };
+float4 OutdoorAOFragInfo : PB_OutdoorAOParams;
+#endif
+
+float4 AnimParams = { PB_time 0.0125, PB_time 0.025, PB_time 0.05, PB_time};
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////// Custom shading pass structure /////////////////////////////////////
+struct fragPassCustom
+{
+  // Custom per pass data     
+  half3 vTangent;        // perturbed tangent vector
+  half3 vBinormal;       // perturbed binormal vector
+  half2 vSurfaceRoughness;
+
+	half fDirOverlayCoef;
+	half fDirOverlayDetailCoef;
+	
+#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+	half2 vNumTexPartsInv;
+	half2 vBaseTCNoOffset;
+#endif
+
+#if %COLORIZING_WITH_MASK
+	half fRegionMask;		//region mask from spec texture
+	half4 vRegionHues;  // hues for region mask colorizing
+	half4 vRegionBrightness;  // brightness for region mask colorizing
+	half4 vRegionSaturation;  // saturation for region mask colorizing
+#endif
+
+#if %WEAPON
+	half4 vWeaponAttribs; // x - zone quality
+#endif
+
+#if %SNDUVS
+	half2 vSecondTC;
+#endif
+};
+
+struct fragLightPassCustom
+{
+}; 
+
+#if %DIR_OVERLAY || %BLENDLAYER
+sampler2D BlendLayerSampler
+{
+  string UIName = "Second Diffuse Map";
+  string UIDescription = "Diffuse Map for the second blend layer";
+  Texture = $CustomMap;
+  sRGBLookup = true;
+};
+#endif
+
+
+#if %DIR_OVERLAY || %BLENDLAYER
+sampler2D BumpMap2Sampler
+{
+  string UIName = "Second Bump Map";
+  string UIDescription = "Bump Map for the second blend layer";
+  Texture = $CustomSecondaryMap;
+  sRGBLookup = false;
+};
+#endif
+
+#if %OVERLAY
+sampler2D ColorMapSampler
+{
+  Texture = $DecalOverlay;
+  sRGBLookup = true;
+};
+#endif
+
+#if %DIR_OVERLAY || %BLENDLAYER
+sampler2D HeightMap2Sampler
+{
+  string UIName = "Second Height Map";
+  string UIDescription = "Height Map for the second blend layer";
+  Texture = $Subsurface;
+  sRGBLookup = false;
+};
+
+sampler2D BlendMapSampler
+{
+  string UIName = "Blending Map";
+  string UIDescription = "Blending Map between the two layers";
+	Texture = $Opacity;
+	sRGBLookup = false;
+};
+
+sampler2D smoothnessMap2Sampler
+{
+  Texture = $SmoothnessSecondary;
+  sRGBLookup = false;
+};
+#endif
+
+/* WH[Woody]: we never use it
+#if %DECAL
+sampler2D DecalOpacityMapSampler
+{
+  string UIName = "Decal Opacity Map";
+  string UIDescription = "Opacity map for decal";
+	Texture = $Opacity;
+	sRGBLookup = false;
+};
+#endif
+*/
+
+#if %SNDUVS && %BLENDLAYER
+// WH[Woody]: to make work our emissivity
+sampler2D glowDecalMaskSampler
+{
+  Texture = $DecalOverlay;
+};
+#endif
+
+#if %WEAPON
+sampler2D WeaponBloodRustSpecAndInt
+{
+  Texture = $Subsurface;
+	MinFilter = LINEAR;
+	MagFilter = LINEAR;
+	MipFilter = LINEAR;
+};
+sampler2D WeaponMaskSampler
+{
+  Texture = $CustomMap;
+	MinFilter = POINT;
+	MagFilter = POINT;
+	MipFilter = POINT;
+  sRGBLookup = false;
+};
+#endif
+
+#if %BLEND_WITH_TERRAIN
+sampler2D TerrainBaseMapSampler = sampler_state
+{
+  Texture = $FromObj;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = LINEAR;
+	AddressU = Clamp;
+	AddressV = Clamp;  
+  sRGBLookup = true; 
+};
+#endif
+
+#if %DIRT_SYSTEM
+sampler2D DirtBloodMaskSampler = sampler_state
+{
+	string UIName = "Dirt Blood Mask";
+  string UIDescription = "Dirt&Blood mask for dirt system";
+  Texture = $Emittance;
+	MinFilter = POINT;
+	MagFilter = POINT;
+	MipFilter = POINT;
+  sRGBLookup = false;
+};
+
+sampler2D DirtBloodMapSampler = sampler_state
+{
+  string UIName = "Dirt Blood Map";
+  string UIDescription = "Dirt&Blood map for dirt system";
+  Texture = $DecalOverlay;
+  sRGBLookup = true;
+};
+
+sampler2D scratchBumpSampler = sampler_state
+{
+  string UIName = "Scratch Normal Map";
+  string UIDescription = "Scratch Bump Map for dirt system";
+  Texture = $CustomSecondaryMap;
+  sRGBLookup = false;
+};
+
+sampler2D scratchSpecSampler = sampler_state
+{
+  string UIName = "Scratch Spec Map";
+  string UIDescription = "Scratch Specula Map for dirt system";
+  Texture = $EnvironmentCubeMap;
+  sRGBLookup = true;
+};
+
+sampler2D scratchSampler = sampler_state
+{
+  string UIName = "Scratch Map";
+  string UIDescription = "Scratch Map for dirt system";
+  Texture = $CustomMap;
+};
+
+sampler2D scratchSmoothnessSampler
+{
+  Texture = $SmoothnessSecondary;
+  sRGBLookup = false;
+};
+
+// WH[TBa]: we must disable the emittance sampler when we use the slot for the dirt system
+#else
+
+sampler2D emittanceMapSampler
+{
+  string UIName = "Emittance";
+  string UIDescription = "Emittance color/intensity map";
+	Texture = $Emittance;
+};
+
+#endif
+
+#include "ShadeLib.cfi"
+
+// Tweakables /////////////////
+
+half EmittanceMapGamma
+<
+  psregister = PS_REG_PM_4.z;
+  string UIWidget = "slider";
+  string UIName = "Emittance Map Gamma";
+	string UIDescription = "Expand range of emittance texture";
+  float UIMin = 1.0;
+  float UIMax = 2.0;
+  float UIStep = 0.1;
+> = 1.0;
+
+#if %OFFSET_BUMP_MAPPING
+half ObmDisplacement
+<
+  psregister = PS_REG_PM_3.w;
+  string UIWidget = "slider";
+  string UIName = "OBM Displacement";
+  float UIMin = 0.0;
+  float UIMax = 0.025;
+  float UIStep = 0.001;
+> = 0.004;
+#endif
+
+#if %PARALLAX_OCCLUSION_MAPPING
+half PomDisplacement
+<
+  psregister = PS_REG_PM_4.x;
+  string UIWidget = "slider";
+  string UIName = "POM Displacement";
+  float UIMin = 0.0;
+  float UIMax = 0.05;
+  float UIStep = 0.001;
+> = 0.025;
+#endif
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+half SilPomDisplacement
+<
+  psregister = PS_REG_PM_10.x;
+  vsregister = VS_REG_PM_5.w;
+  string UIWidget = "slider";
+  string UIName = "Silhouette POM Displacement";
+  float UIMin = 0.001;
+  float UIMax = 10.0;
+  float UIStep = 0.001;
+> = 0.025;
+
+float SilPomNumSteps
+<
+  psregister = PS_REG_PM_10.y;
+  string UIWidget = "slider";
+  string UIName = "Silhouette POM Number of steps";
+  float UIMin = 4.0;
+  float UIMax = 512.0;
+  float UIStep = 1.0;
+> = 256.0;
+
+float SilPomStepSizeViewDep
+<
+  psregister = PS_REG_PM_10.z;
+  string UIWidget = "slider";
+  string UIName = "Silhouette POM Step size view independence";
+  float UIMin = 1.0;
+  float UIMax = 10.0;
+  float UIStep = 0.1;
+> = 1.0;
+#endif
+
+#if %OFFSET_BUMP_MAPPING || %PARALLAX_OCCLUSION_MAPPING || %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+half HeightBias
+<
+  psregister = PS_REG_PM_4.w;
+  vsregister = VS_REG_PM_6.x;
+  string UIWidget = "slider";
+  string UIName = "Height bias";
+  float UIMin = 0.0;
+  float UIMax = 1.0;
+  float UIStep = 0.05;
+> = 1.0;
+
+half SelfShadowStrength
+<
+  psregister = PS_REG_PM_4.y;
+  string UIWidget = "slider";
+  string UIName = "Self shadow strength";
+  float UIMin = 0.0;
+  float UIMax = 5.0;
+  float UIStep = 0.1;
+> = 3.0;
+#endif
+
+#if %SNDUVS
+half SndUVsTileU
+<
+	vsregister = VS_REG_PM_9.x;
+	string UIHelp = "2nd UVS Tile U";                   
+	string UIName = "Tiling for second UVs textures in U";    
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 64.0;
+	float UIStep = 0.01;
+> = 1.0;
+
+half SndUVsTileV
+<
+	vsregister = VS_REG_PM_9.y;
+	string UIHelp = "2nd UVS Tile V";      
+	string UIName = "Tiling for second UVs textures in V";      
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 64.0;
+	float UIStep = 0.01;
+> = 1.0;
+#endif
+
+#if %DETAIL_MAPPING || %DETAIL_ATLAS
+	half DetailBumpScale
+	<
+	  psregister = PS_REG_PM_5.x;
+	  string UIHelp = "Set detail bump scale";                     
+	  string UIName = "Detail bump scale";    	  
+	  string UIWidget = "slider";
+	  float UIMin = 0.0;
+	  float UIMax = 10.0;
+	  float UIStep = 0.1;
+	> = 0.5;
+	
+	half DetailDiffuseScale
+	<
+	  psregister = PS_REG_PM_5.y;
+	  string UIHelp = "Set diffuse detail blend scale";                     
+	  string UIName = "Detail diffuse scale";    	  
+	  string UIWidget = "slider";
+	  float UIMin = 0.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.1;
+	> = 0.5;
+
+	half DetailGlossScale
+	<
+	  psregister = PS_REG_PM_5.z;
+	  string UIHelp = "Set gloss detail blend scale";                     
+	  string UIName = "Detail gloss scale";    	  
+	  string UIWidget = "slider";
+	  float UIMin = 0.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.1;
+	> = 0.5;
+#endif
+
+#if %OVERLAY
+half OverlayDetailR
+<
+  psregister = PS_REG_PM_10.y;
+  string UIHelp = "Overlay detail color R";
+  string UIName = "Overlay detail color R";
+  string UIWidget = "slider";
+  float UIMin = 0.0;
+  float UIMax = 1.0;
+  float UIStep = 0.05;
+> = 1.0;
+
+half OverlayDetailG
+<
+  psregister = PS_REG_PM_10.z;
+  string UIHelp = "Overlay detail color G";
+  string UIName = "Overlay detail color G";
+  string UIWidget = "slider";
+  float UIMin = 0.0;
+  float UIMax = 1.0;
+  float UIStep = 0.05;
+> = 1.0;
+
+half OverlayDetailB
+<
+  psregister = PS_REG_PM_10.w;
+  string UIHelp = "Overlay detail color B";
+  string UIName = "Overlay detail color B";
+  string UIWidget = "slider";
+  float UIMin = 0.0;
+  float UIMax = 1.0;
+  float UIStep = 0.05;
+> = 1.0;
+
+half OverlayTiling
+<
+  psregister = PS_REG_PM_10.x;
+  string UIHelp = "Set tiling of overlay layer";
+  string UIName = "Overlay Tiling";
+  string UIWidget = "slider";
+  float UIMin = 0.0;
+  float UIMax = 16.0;
+  float UIStep = 0.05;
+> = 1.0;
+#endif
+
+#if %BLENDLAYER
+half BlendFactor
+<
+  psregister = PS_REG_PM_8.x;
+	vsregister = VS_REG_PM_5.x;
+	dsregister = VS_REG_PM_5.x;
+  string UIHelp = "Change visbility of blended layer";
+  string UIName = "Blend Factor";
+  string UIWidget = "slider";
+  float UIMin = 0.0;
+  float UIMax = 16.0;
+  float UIStep = 0.2;
+> = 8.0;
+
+half BlendLayer2Tiling
+<
+  psregister = PS_REG_PM_8.y;
+  vsregister = VS_REG_PM_5.y;
+  dsregister = VS_REG_PM_5.y;
+  string UIHelp = "Change tiling of 2nd blend layer";
+  string UIName = "Blend Layer 2 Tiling";
+  string UIWidget = "slider";
+  float UIMin = 0.0;
+  float UIMax = 20.0;
+  float UIStep = 0.005;
+> = 1.0;
+
+half BlendFalloff
+<
+  psregister = PS_REG_PM_8.z;
+	vsregister = VS_REG_PM_5.z;
+	dsregister = VS_REG_PM_5.z;
+  string UIHelp = "Change falloff of blending";
+  string UIName = "Blend Falloff";
+  string UIWidget = "slider";
+  float UIMin = 0.1;
+  float UIMax = 128.0;
+  float UIStep = 1.0;
+> = 32.0;
+
+half BlendLayer2Specular
+<
+  psregister = PS_REG_PM_8.w;
+  string UIHelp = "Change specular intensity of 2nd blend layer";
+  string UIName = "Blend Layer 2 Spec";
+  string UIWidget = "slider";
+  float UIMin = 0.02;
+  float UIMax = 0.05;
+  float UIStep = 0.001;
+> = 0.04;
+
+half BlendMaskTiling
+<
+  psregister = PS_REG_PM_7.w;
+  vsregister = VS_REG_PM_4.y;
+  dsregister = VS_REG_PM_4.y;
+  string UIHelp = "Change tiling of blend mask";
+  string UIName = "Blend Mask Tiling";
+  string UIWidget = "slider";
+  float UIMin = 0.05;
+  float UIMax = 20.0;
+  float UIStep = 0.05;
+> = 1.0;
+#endif
+
+
+#if !%DECAL  // Reusing register
+half SSSIndex
+<
+  psregister = PS_REG_PM_7.x;
+  string UIHelp = "Change subsurface scattering profile and amount (0.0-0.99: marble, 1.0-1.99: skin)";
+  string UIName = "SSS Index";
+  string UIWidget = "slider";
+  float UIMin = 0.0;
+  float UIMax = 3.99;
+  float UIStep = 0.005;
+> = 0;
+#endif
+
+#if %DECAL
+half DecalFalloff
+<
+  psregister = PS_REG_PM_7.y;
+  string UIHelp = "Pow applied to decal alpha";
+  string UIName = "Decal Alpha Falloff";
+  string UIWidget = "slider";
+  float UIMin = 0.0001;
+  float UIMax = 128.0;
+  float UIStep = 1;
+> = 1;
+
+half DecalAlphaMult
+<
+  psregister = PS_REG_PM_7.z;
+  string UIHelp = "Multiplier applied to decal alpha";
+  string UIName = "Decal Alpha Multiplier";
+  string UIWidget = "slider";
+  float UIMin = 0;
+  float UIMax = 10;
+  float UIStep = 0.01;
+> = 1;
+
+half DecalDiffuseOpacity
+<
+  psregister = PS_REG_PM_7.x;
+  string UIHelp = "Opacity multiplier for fading out decal diffuse color";
+  string UIName = "Decal Diffuse Opacity";
+  string UIWidget = "slider";
+  float UIMin = 0;
+  float UIMax = 1;
+  float UIStep = 0.01;
+> = 1;
+#endif
+
+float4 GlowParams : PB_GlowParams;
+
+#if %DIR_OVERLAY
+//half4 DirOverlay
+//<
+//  psregister = PS_REG_PM_8; // use BlendLayer registers as it is turned off for DirOverlay
+//  vsregister = VS_REG_PM_5; // --||--
+//  string UIHelp = "Dir overlay vector (x,y,z) and amount (w)";                   
+//  string UIName = "Dir overlay";    
+//  string UIWidget = "color"; //?
+//> = {1.0, 0.0, 0.0, 2.0};
+
+	half DirOverlayX
+	<
+	  psregister = PS_REG_PM_8.x;
+	  string UIHelp = "Dir overlay vector (x)";                   
+	  string UIName = "Dir overlay X";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = -1.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.1;
+	> = 1.0;
+
+	half DirOverlayY
+	<
+	  psregister = PS_REG_PM_8.y;
+	  string UIHelp = "Dir overlay vector (y)";                   
+	  string UIName = "Dir overlay Y";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = -1.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.1;
+	> = 0.0;
+
+	half DirOverlayZ
+	<
+	  psregister = PS_REG_PM_8.z;
+	  string UIHelp = "Dir overlay vector (z)";
+	  string UIName = "Dir overlay Z";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = -1.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.1;
+	> = 0.0;
+
+	half DirOverlayThresholdMin
+	<
+	  psregister = PS_REG_PM_8.w; //used only in PS
+	  string UIHelp = "Dir overlay threshold min (where overlay is 0%)";
+	  string UIName = "Dir overlay threshold min";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = -1.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.25;
+	> = 0.0;
+
+	half DirOverlayThresholdMax
+	<
+	  psregister = PS_REG_PM_6.y; //used only in PS
+	  string UIHelp = "Dir overlay threshold max (where overlay is 100%)";
+	  string UIName = "Dir overlay threshold max";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = -1.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.25;
+	> = 1.0;
+
+	half DirOverlayBumpScale
+	<
+	  psregister = PS_REG_PM_6.z; //used only in PS
+	  string UIHelp = "Dir overlay macro normal scale";
+	  string UIName = "Dir overlay normal scale";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = 0.0;
+	  float UIMax = 5.0;
+	  float UIStep = 0.25;
+	> = 1.0;
+
+	half DirOverlayTilingU
+	<
+		psregister = PS_REG_PM_11.x;
+		string UIHelp = "Dir overlay tiling U";
+		string UIName = "Dir overlay tiling U";
+		string UIWidget = "slider";
+		float UIMin = 0.0;
+		float UIMax = 8.0;
+		float UIStep = 0.1;
+	> = 1.0;
+
+	half DirOverlayTilingV
+	<
+		psregister = PS_REG_PM_11.y;
+		string UIHelp = "Dir overlay tiling V";
+		string UIName = "Dir overlay tiling V";
+		string UIWidget = "slider";
+		float UIMin = 0.0;
+		float UIMax = 8.0;
+		float UIStep = 0.1;
+	> = 1.0;
+#endif
+
+#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+	half NumTexParts
+	<
+	  psregister = PS_REG_PM_8.x;
+		vsregister = VS_REG_PM_6.y;
+	  string UIHelp = "Number of different texture parts the shader should fetch from.";
+	  string UIName = "Number of tex. parts";
+	  string UIWidget = "slider"; //?
+	  float UIMin = 1.0;
+	  float UIMax = 10.0;
+	  float UIStep = 1.0;
+	> = 1.0;
+
+	half RandomValueScale
+	<
+	  psregister = PS_REG_PM_8.y;
+	  string UIHelp = "Random value generator scale";
+	  string UIName = "Random value scale";
+	  string UIWidget = "slider"; //?
+	  float UIMin = 1.0;
+	  float UIMax = 2.0;
+	  float UIStep = 0.001;
+	> = 1.234;
+
+	half RandomValueOffset
+	<
+	  psregister = PS_REG_PM_8.z;
+	  string UIHelp = "Random value generator offset";
+	  string UIName = "Random value offset";
+	  string UIWidget = "slider"; //?
+	  float UIMin = -1000.0;
+	  float UIMax = 1000.0;
+	  float UIStep = 0.1;
+	> = 0.0;
+#endif
+
+#if %COLORIZING || %COLORIZING_WITH_MASK
+half ColorizingHue
+<
+	psregister = PS_REG_PM_11.x;
+	string UIHelp = "Hue shift";
+	string UIName = "Zone0 Colorizing Hue";
+	string UIWidget = "slider"; //?
+	float UIMin = -180.0;
+	float UIMax = 180.0;
+	float UIStep = 10.0;
+> = 0.0;
+
+half ColorizingSaturation
+<
+	psregister = PS_REG_PM_11.y;
+	string UIHelp = "Saturation multiplier";
+	string UIName = "Zone0 Colorizing Saturation";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 10.0;
+	float UIStep = 1.0;
+> = 1.0;
+
+half ColorizingBrightness
+<
+	psregister = PS_REG_PM_11.z;
+	string UIHelp = "Brightness multiplier";
+	string UIName = "Zone0 Colorizing Brightness";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 10.0;
+	float UIStep = 1.0;
+> = 1.0;
+#endif
+
+#if %COLORIZING_WITH_MASK
+half MaskHue1
+<
+	psregister = PS_REG_PM_11.w;
+	string UIHelp = "Hue shift region 1 (0.2..0.5)";
+	string UIName = "Zone1 Colorizing Hue";
+	string UIWidget = "slider"; //?
+	float UIMin = -180.0;
+	float UIMax = 180.0;
+	float UIStep = 10.0;
+> = 0.0;
+
+half MaskHue2
+<
+	psregister = PS_REG_PM_12.x;
+	string UIHelp = "Hue shift region 2 (0.5..0.8)";
+	string UIName = "Zone2 Colorizing Hue";
+	string UIWidget = "slider"; //?
+	float UIMin = -180.0;
+	float UIMax = 180.0;
+	float UIStep = 10.0;
+> = 0.0;
+
+half MaskHue3
+<
+	psregister = PS_REG_PM_12.y;
+	string UIHelp = "Hue shift region 3 (0.8..1.0)";
+	string UIName = "Zone3 Colorizing Hue";
+	string UIWidget = "slider"; //?
+	float UIMin = -180.0;
+	float UIMax = 180.0;
+	float UIStep = 10.0;
+> = 0.0;
+
+half MaskBrightness1
+<
+	psregister = PS_REG_PM_12.z;
+	string UIHelp = "Brightness shift region 1 (0.2..0.5)";
+	string UIName = "Zone1 Colorizing Brightness";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 10.0;
+	float UIStep = 1.0;
+> = 1.0;
+
+half MaskBrightness2
+<
+	psregister = PS_REG_PM_12.w;
+	string UIHelp = "Brightness shift region 2 (0.5..0.8)";
+	string UIName = "Zone2 Colorizing Brightness";
+	string UIWidget = "slider"; //?
+	  float UIMin = 0.0;
+	float UIMax = 10.0;
+	float UIStep = 1.0;
+> = 1.0;
+
+half MaskBrightness3
+<
+	psregister = PS_REG_PM_13.x;
+	string UIHelp = "Brightness shift region 3 (0.8..1.0)";
+	string UIName = "Zone3 Colorizing Brightness";
+	string UIWidget = "slider"; //?
+	  float UIMin = 0.0;
+	float UIMax = 10.0;
+	float UIStep = 1.0;
+> = 1.0;
+
+half MaskSaturation1
+<
+	psregister = PS_REG_PM_13.y;
+	string UIHelp = "Saturation shift region 1 (0.2..0.5)";
+	string UIName = "Zone1 Colorizing Saturation";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 10.0;
+	float UIStep = 1.0;
+> = 1.0;
+
+half MaskSaturation2
+<
+	psregister = PS_REG_PM_13.z;
+	string UIHelp = "Saturation shift region 2 (0.5..0.8)";
+	string UIName = "Zone2 Colorizing Saturation";
+	string UIWidget = "slider"; //?
+	  float UIMin = 0.0;
+	float UIMax = 10.0;
+	float UIStep = 1.0;
+> = 1.0;
+
+half MaskSaturation3
+<
+	psregister = PS_REG_PM_13.w;
+	string UIHelp = "Saturation shift region 3 (0.8..1.0)";
+	string UIName = "Zone3 Colorizing Saturation";
+	string UIWidget = "slider"; //?
+	  float UIMin = 0.0;
+	float UIMax = 10.0;
+	float UIStep = 1.0;
+> = 1.0;
+#endif
+
+#if %WEAPON
+half4 WeaponBloodColor
+<
+  psregister = PS_REG_PM_16;
+  string UIHelp = "Weapon Blood Color";
+  string UIName = "Weapon Blood Color";
+  string UIWidget = "color";
+> = {0.3, 0.0, 0.0, 1.0};
+
+half WeaponBloodBlendFactor
+<
+  psregister = PS_REG_PM_17.x;
+  string UIHelp = "Change visibility of blended blood layer";
+  string UIName = "Weapon Blood Factor";
+  string UIWidget = "slider";
+	float UIMin = 0.0;
+  float UIMax = 16.0;
+  float UIStep = 0.2;
+> = 8.0;
+
+half WeaponBloodBlendFalloff
+<
+  psregister = PS_REG_PM_17.y;
+  string UIHelp = "Change falloff of blood blending";
+  string UIName = "Weapon Blood Falloff";
+  string UIWidget = "slider";
+  float UIMin = 0.1;
+  float UIMax = 128.0;
+  float UIStep = 1.0;
+> = 32.0;
+
+half WeaponBloodGloss
+<
+  psregister = PS_REG_PM_15.w;
+  string UIHelp = "Weapon blood glossiness";
+  string UIName = "Weapon Blood Gloss";
+  string UIWidget = "slider";
+	float UIMin = 1.0;
+  float UIMax = 255.0;
+  float UIStep = 1.0;
+> = 130.0;
+
+half WeaponBloodSpecular
+<
+  psregister = PS_REG_PM_18.x;
+  string UIHelp = "Weapon blood specular";
+  string UIName = "Weapon Blood Specular";
+  string UIWidget = "slider";
+	float UIMin = 0.0;
+  float UIMax = 1.0;
+  float UIStep = 0.1;
+> = 0.2;
+
+half WeaponBloodTexScale
+<
+  psregister = PS_REG_PM_15.z;
+  string UIHelp = "Weapon blood tex scale";
+  string UIName = "Weapon Blood Scale";
+  string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 16.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+half WeaponRustBlendFactor
+<
+  psregister = PS_REG_PM_17.z;
+  string UIHelp = "Change visibility of blended rust layer";
+  string UIName = "Weapon Rust Factor";
+  string UIWidget = "slider";
+	float UIMin = 0.0;
+  float UIMax = 16.0;
+  float UIStep = 0.2;
+> = 8.0;
+
+half WeaponRustBlendFalloff
+<
+  psregister = PS_REG_PM_17.w;
+  string UIHelp = "Change falloff of rust blending";
+  string UIName = "Weapon Rust Falloff";
+  string UIWidget = "slider";
+  float UIMin = 0.1;
+  float UIMax = 128.0;
+  float UIStep = 1.0;
+> = 32.0;
+
+half WeaponRustBlend
+<
+  psregister = PS_REG_PM_15.x;
+  string UIHelp = "Weapon rust blend";
+  string UIName = "Weapon Rust Blend";
+  string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+half WeaponRustTexScale
+<
+  psregister = PS_REG_PM_15.y;
+  string UIHelp = "Weapon rust tex scale";
+  string UIName = "Weapon Rust Scale";
+  string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 16.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+half WeaponQualityZone0
+<
+	psregister = PS_REG_PM_11.x;
+	string UIHelp = "Zone0 Quality";
+	string UIName = "Zone0 Quality";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+half WeaponQualityZone1
+<
+	psregister = PS_REG_PM_11.y;
+	string UIHelp = "Zone1 Quality";
+	string UIName = "Zone1 Quality";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+half WeaponQualityZone2
+<
+	psregister = PS_REG_PM_11.z;
+	string UIHelp = "Zone2 Quality";
+	string UIName = "Zone2 Quality";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+half WeaponQualityZone3
+<
+	psregister = PS_REG_PM_11.w;
+	string UIHelp = "Zone3 Quality";
+	string UIName = "Zone3 Quality";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+half WeaponQualityZone4
+<
+	psregister = PS_REG_PM_12.x;
+	string UIHelp = "Zone4 Quality";
+	string UIName = "Zone4 Quality";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+half WeaponQualityZone5
+<
+	psregister = PS_REG_PM_12.y;
+	string UIHelp = "Zone5 Quality";
+	string UIName = "Zone5 Quality";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.01;
+> = 1.0;
+
+half WeaponQualityZone6
+<
+	psregister = PS_REG_PM_12.z;
+	string UIHelp = "Zone6 Quality";
+	string UIName = "Zone6 Quality";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+half WeaponQualityZone7
+<
+	psregister = PS_REG_PM_12.w;
+	string UIHelp = "Zone7 Quality";
+	string UIName = "Zone7 Quality";
+	string UIWidget = "slider"; //?
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.1;
+> = 0.0;
+#endif // WEAPON
+
+#if %DIRT_SYSTEM
+	half4 DirtColor
+	<
+		psregister = PS_REG_PM_25;
+		string UIHelp = "Color tint of dirt";                   
+		string UIName = "DS_ColorDirt";    
+		string UIWidget = "color";
+	> = {1.0, 1.0, 1.0, 1.0};
+
+	half4 BloodColor
+	<
+		psregister = PS_REG_PM_26;
+		string UIHelp = "Color tint of blood";                   
+		string UIName = "DS_ColorBlood";    
+		string UIWidget = "color";
+	> = {1.0, 1.0, 1.0, 1.0};
+
+	half DirtSpec
+	<
+		psregister = PS_REG_PM_14.x;
+		string UIHelp = "Dirt spec";
+		string UIName = "DS_SpecDirt";
+		string UIWidget = "slider"; //?
+		float UIMin = -1.0;
+		float UIMax = 1.0;
+		float UIStep = 0.1;
+	> = 0.0;
+
+	half DirtGloss
+	<
+		psregister = PS_REG_PM_24.z;
+		string UIHelp = "Dirt gloss";
+		string UIName = "DS_GlossDirt";
+		string UIWidget = "slider"; //?
+		float UIMin = 0.0;
+		float UIMax = 1.0;
+		float UIStep = 0.05;
+	> = 0.0;
+
+	half BloodSpec
+	<
+	  psregister = PS_REG_PM_14.y;
+	  string UIHelp = "Blood specular";
+	  string UIName = "DS_SpecBlood";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = 0.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.05;
+	> = 0.0;
+
+	half BloodGloss
+	<
+		psregister = PS_REG_PM_24.w;
+		string UIHelp = "Blood gloss";
+		string UIName = "DS_GlossBlood";
+		string UIWidget = "slider"; //?
+		float UIMin = 0.0;
+		float UIMax = 1.0;
+		float UIStep = 0.05;
+	> = 0.0;
+
+	half DirtIntensity
+	<
+	  psregister = PS_REG_PM_14.z;
+	  string UIHelp = "Dirt Intensity";                   
+	  string UIName = "DS_IntensityDirt";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = 0.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.1;
+	> = 0.0;
+
+	half ScratchIntensity
+	<
+	  psregister = PS_REG_PM_14.w;
+	  string UIHelp = "Scratch Intensity";                   
+	  string UIName = "DS_IntensityScratch";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = 0.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.1;
+	> = 0.0;
+
+	half ScratchSeed
+	<
+	  psregister = PS_REG_PM_24.y;
+	  string UIHelp = "Scratch Seed";                   
+	  string UIName = "DS_SeedScratch";    
+	  string UIWidget = "slider"; //?
+	  float UIMin = 0.0;
+	  float UIMax = 1.0;
+	  float UIStep = 0.1;
+	> = 0.0;
+
+	half4 ZoneBlood1
+	<
+		psregister = PS_REG_PM_15;
+		string UIHelp = "Blood zones 1-4";                   
+		string UIName = "DS_ZoneBlood1";    
+		string UIWidget = "color";
+	> = {0.0, 0.0, 0.0, 0.0};
+
+	half4 ZoneBlood2
+	<
+		psregister = PS_REG_PM_16;
+		string UIHelp = "Blood zones 5-8";                   
+		string UIName = "DS_ZoneBlood2";    
+		string UIWidget = "color";
+	> = {0.0, 0.0, 0.0, 0.0};
+
+	half4 ZoneBlood3
+	<
+		psregister = PS_REG_PM_17;
+		string UIHelp = "Blood zones 9-12";                   
+		string UIName = "DS_ZoneBlood3";    
+		string UIWidget = "color";
+	> = {0.0, 0.0, 0.0, 0.0};
+
+	half4 ZoneBlood4
+	<
+		psregister = PS_REG_PM_18;
+		string UIHelp = "Blood zones 13-16";                   
+		string UIName = "DS_ZoneBlood4";    
+		string UIWidget = "color";
+	> = {0.0, 0.0, 0.0, 0.0};
+
+	half4 ZoneBlood5
+	<
+		psregister = PS_REG_PM_19;
+		string UIHelp = "Blood zones 17-20";                   
+		string UIName = "DS_ZoneBlood5";    
+		string UIWidget = "color";
+	> = {0.0, 0.0, 0.0, 0.0};
+
+	half4 ZoneBlood6
+	<
+		psregister = PS_REG_PM_20;
+		string UIHelp = "Blood zones 21-24";                   
+		string UIName = "DS_ZoneBlood6";    
+		string UIWidget = "color";
+	> = {0.0, 0.0, 0.0, 0.0};
+
+	half4 ZoneBlood7
+	<
+		psregister = PS_REG_PM_21;
+		string UIHelp = "Blood zones 25-28";                   
+		string UIName = "DS_ZoneBlood7";    
+		string UIWidget = "color";
+	> = {0.0, 0.0, 0.0, 0.0};
+
+	half4 ZoneBlood8
+	<
+		psregister = PS_REG_PM_22;
+		string UIHelp = "Blood zones 29-32";                   
+		string UIName = "DS_ZoneBlood8";    
+		string UIWidget = "color";
+	> = {0.0, 0.0, 0.0, 0.0};
+
+	half4 ZoneBlood9
+	<
+		psregister = PS_REG_PM_23;
+		string UIHelp = "Blood zones 33-36";                   
+		string UIName = "DS_ZoneBlood9";    
+		string UIWidget = "color";
+	> = {0.0, 0.0, 0.0, 0.0};
+
+#endif //DIRT_SYSTEM
+
+#if %CLIP_BY_VERTEX_COLOR
+
+float ClipControl
+<
+  vsregister = VS_REG_PM_4.x;
+  string UIName = "Clip control";
+  string UIWidget = "slider";
+  float UIMin = 0.0;
+  float UIMax = 1.0;
+  float UIStep = 1.0;
+> = 0.0;
+
+#endif //CLIP_BY_VERTEX_COLOR
+
+//=========================================================================
+
+#include "VertexLib.cfi"
+
+///////////////////////////////
+// Samplers
+
+
+
+//=======================================================================
+//  Lighting
+//=======================================================================
+
+///////////////// light vertex shader //////////////////
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+vert2GeomGeneral IlluminationVS(app2vertGeneral IN)
+#else
+vert2FragGeneral IlluminationVS(app2vertGeneral IN)
+#endif
+{
+  vert2FragGeneral OUT = (vert2FragGeneral)0; 
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+  vert2GeomGeneral OUT_ext = (vert2GeomGeneral)0; 
+#endif
+
+  streamPos vertPassPos = (streamPos)0;
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+  vs_shared_output(IN, OUT, OUT_ext, vertPassPos, true);
+#else
+  vs_shared_output(IN, OUT, vertPassPos, true);
+#endif
+	
+#if %DECAL && !%_TT_TEXCOORD_PROJ
+	OUT.baseTC.zw = IN.vertCommon.baseTC.xy;
+#endif
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+  OUT_ext.IN = OUT;
+  return OUT_ext;
+#else
+#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+	OUT.baseTC.y /= NumTexParts;
+#endif
+
+#if %BLEND_WITH_TERRAIN && %_RT_BLEND_WITH_TERRAIN_COLOR
+  OUT.baseTC.z = OutdoorAOVertInfo.z*vertPassPos.WorldPos.y+OutdoorAOVertInfo.x;
+  OUT.baseTC.w = OutdoorAOVertInfo.z*vertPassPos.WorldPos.x+OutdoorAOVertInfo.y;
+#endif
+
+  return OUT;
+#endif
+}
+
+///////////////// geometry shaders //////////////////
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+[maxvertexcount(9)]
+void IlluminationGS(triangle vert2GeomGeneral In[3], inout TriangleStream<geom2FragGeneral> OutStream)
+{
+	EmitPrismG(In[0], In[1], In[2], OutStream);
+}
+#endif
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+void frag_unify_parameters( inout fragPass pPass )
+{
+  
+  pPass.bRenormalizeNormal = true;
+  pPass.bForceRenormalizeNormal = true;
+  pPass.bHemisphereLighting = true;
+  pPass.bDisableInShadowShading = true;
+  pPass.bDeferredSpecularShading = true;
+  
+  pPass.fFresnel_Bias = 1;
+  pPass.fFresnel_Scale = 0;
+
+#if %OFFSET_BUMP_MAPPING || %PARALLAX_OCCLUSION_MAPPING || %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+  GetMicroDetailParams(pPass.nMicroDetailQuality, pPass.fBumpHeightScale, pPass.fHeightBias, pPass.fSelfShadowStrength);
+#endif
+
+#if %VERTCOLORS
+  pPass.bVertexColors = true;
+#endif
+
+#if %DETAIL_MAPPING || %DETAIL_ATLAS
+	pPass.bDetailBumpMapping = true;
+	pPass.vDetailBumpTilling = half2(DetailParams.xy);
+	pPass.fDetailBumpScale = DetailBumpScale;
+	pPass.vDetailBlendAmount = half2(DetailDiffuseScale, DetailGlossScale);
+	
+	#if %ALPHAMASK_DETAILMAP
+		pPass.bDetailBumpMappingMasking = true;
+	#endif
+	
+#endif
+
+#if %COLORIZING_WITH_MASK
+	pPass.pCustom.vRegionHues = half4(ColorizingHue,MaskHue1,MaskHue2,MaskHue3);
+	pPass.pCustom.vRegionBrightness = half4(ColorizingBrightness,MaskBrightness1,MaskBrightness2,MaskBrightness3);
+	pPass.pCustom.vRegionSaturation = half4(ColorizingSaturation,MaskSaturation1,MaskSaturation2,MaskSaturation3);
+#endif
+
+#if %WEAPON
+	// fetch mask Id
+	half4 weaponMask = GetTexture2D(WeaponMaskSampler, pPass.IN.baseTC.xy);
+	pPass.pCustom.vWeaponAttribs.zw = weaponMask.yw;
+#endif //%WEAPON
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+void frag_custom_begin( inout fragPass pPass )
+{
+  float4 baseTC = pPass.IN.baseTC;
+  float4 bumpTC = pPass.IN.bumpTC;
+
+  // load the diffuse texture
+#if %DECAL && %_RT_DECAL_TEXGEN_2D
+  #if %_TT_TEXCOORD_PROJ
+   pPass.cDiffuseMap = GetTexture2DProj(diffuseMapSampler_Decal, baseTC.xyzw);
+  #else
+   pPass.cDiffuseMap = GetTexture2D(diffuseMapSampler_Decal, baseTC.xy);
+  #endif 
+#endif
+
+  // load the gloss
+  pPass.cSpecularMap = MatSpecColor;
+
+#if %COLORIZING_WITH_MASK
+	half4 glossMap = tex2D(specularMapSampler, baseTC.xy);
+
+	//store region mask (G channel)
+	pPass.pCustom.fRegionMask = glossMap.g;
+
+	#if %SPECULAR_MAP
+		pPass.cSpecularMap = glossMap.rrra; //specular map is gray, spec in R channel, gloss in A...
+	#endif
+#else
+#if %SPECULAR_MAP
+  	#if !%SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+    pPass.cSpecularMap *= GetTexture2D(specularMapSampler, baseTC.xy);
+  	#else
+    pPass.cSpecularMap *= GetTexture2DLod(specularMapSampler, float4(baseTC.xy, 0, 0)); // TODO: find way to compute lod without gradients as they cause pixel artifacts at fin / shell transition
+		#endif
+	#endif
+#endif  
+
+#if %COLORIZING_WITH_MASK
+	int regionIndex = floor(pPass.pCustom.fRegionMask*3.9999);
+	pPass.cDiffuseMap.xyz = TransformHSV(pPass.cDiffuseMap.xyz,pPass.pCustom.vRegionHues[regionIndex],pPass.pCustom.vRegionSaturation[regionIndex],pPass.pCustom.vRegionBrightness[regionIndex]);
+#endif
+
+#if %COLORIZING
+	pPass.cDiffuseMap.xyz = TransformHSV(pPass.cDiffuseMap.xyz,ColorizingHue,ColorizingSaturation,ColorizingBrightness);
+#endif
+
+	pPass.fGloss *= GetTexture2D(smoothnessMapSampler, baseTC.xy).r;
+
+  // Output alpha
+  half fAlpha = pPass.cDiffuseMap.a * MatDifColor.w;
+  if (pPass.bVertexColors)
+    fAlpha *= pPass.IN.Color.w;
+
+#if %DECAL
+	#if !%_TT_TEXCOORD_PROJ
+		//fAlpha *= GetTexture2D(DecalOpacityMapSampler, IN.baseTC.zw).r; WH[Woody]: we never use it
+	#else
+		//fAlpha *= GetTexture2D(DecalOpacityMapSampler, IN.baseTC.xy).r; WH[Woody]: we never use it
+	#endif
+		fAlpha = saturate(pow(fAlpha * DecalAlphaMult, DecalFalloff));
+#endif
+
+#if %_RT_DECAL_TEXGEN_2D
+  fAlpha *= 100.0 / 99.0; //saturate(1 - dot(pPass.IN.DistAtten, pPass.IN.DistAtten));
+#endif
+
+  pPass.fAlpha = fAlpha; //* pPass.IN.Ambient.w;
+
+#if %BLENDLAYER
+	#if !%SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+		half4 diffuseMap2 = GetTexture2D( BlendLayerSampler, baseTC.xy * BlendLayer2Tiling);
+	#else
+		half4 diffuseMap2 = GetTexture2DLod(BlendLayerSampler, float4(baseTC.xy * BlendLayer2Tiling, 0, 0)); // TODO: find way to compute lod without gradients as they cause pixel artifacts at fin / shell transition
+	#endif
+	pPass.cDiffuseMap = lerp( pPass.cDiffuseMap, diffuseMap2, pPass.blendFac );
+	
+	#if !%SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+		half glossLayer2 = GetTexture2D(smoothnessMap2Sampler, baseTC.xy * BlendLayer2Tiling).r;
+	#else
+		half glossLayer2 = GetTexture2DLod(smoothnessMap2Sampler, float4(baseTC.xy * BlendLayer2Tiling, 0, 0)).r; // TODO: find way to compute lod without gradients as they cause pixel artifacts at fin / shell transition
+	#endif
+	pPass.fGloss = lerp( pPass.fGloss, glossLayer2, pPass.blendFac );
+	
+	pPass.cSpecularMap.rgb = lerp( pPass.cSpecularMap.rgb, BlendLayer2Specular, pPass.blendFac );
+#endif
+
+	pPass.cDiffuseMap.xyz *= MatDifColor.xyz;
+
+#if %SNDUVS
+  half4 detColor = tex2D(diffuseMap2Sampler, pPass.IN.terrainDetailTC.xy);
+  pPass.cDiffuseMap.xyz = (4.0 * pPass.cDiffuseMap.xyz * detColor.xyz);
+#endif
+
+#if %DIR_OVERLAY
+		//compute blend amount
+		pPass.pCustom.fDirOverlayCoef = EvaluateDirOverlay(pPass.vNormal.xyz);
+
+	#if %OVERLAY
+		pPass.pCustom.fDirOverlayDetailCoef = EvaluateDirOverlayDetail(pPass.vNormal.xyz);
+	#endif
+#endif
+
+#if %OVERLAY
+		half4 overlayMap = GetTexture2D(ColorMapSampler, baseTC.xy*OverlayTiling);
+		pPass.cDiffuseMap.xyz *= 4.0 * overlayMap;
+#endif
+
+#if %DIR_OVERLAY
+	half4 diffuseMap3 = GetTexture2D( BlendLayerSampler, baseTC.xy * half2(DirOverlayTilingU, DirOverlayTilingV));
+	pPass.cDiffuseMap.rgb = lerp( pPass.cDiffuseMap.rgb, diffuseMap3.rgb, pPass.pCustom.fDirOverlayCoef );
+
+	#if %OVERLAY
+		//additional details on parts with strong overlay (masked by alpha from overlay map)
+		pPass.cDiffuseMap.rgb += half3(OverlayDetailR,OverlayDetailG,OverlayDetailB)*overlayMap.a*pPass.pCustom.fDirOverlayDetailCoef;
+	#endif
+#endif
+
+#if %WEAPON
+	// rust
+	half4 rustTexVal = GetTexture2D(WeaponBloodRustSpecAndInt, baseTC.xy * WeaponRustTexScale);
+	half rustVis = GetLayerBlendingValue(pPass.pCustom.vWeaponAttribs.w, 1.0, WeaponRustBlendFactor, WeaponRustBlendFalloff);
+	rustVis = lerp(0.0, rustVis, WeaponRustBlend);	
+	pPass.cDiffuseMap.rgb = lerp(pPass.cDiffuseMap.rgb, rustTexVal.r, rustVis);
+	pPass.cSpecularMap *= lerp(1, rustTexVal.g, rustVis);
+
+	// blood
+	half4 bloodTexVal = GetTexture2D(WeaponBloodRustSpecAndInt, baseTC.xy * WeaponBloodTexScale);
+	half bloodVis = GetLayerBlendingValue(pPass.pCustom.vWeaponAttribs.z, 1.0, WeaponBloodBlendFactor, WeaponBloodBlendFalloff);
+	pPass.cDiffuseMap.rgb = lerp(pPass.cDiffuseMap.rgb, bloodTexVal.b * WeaponBloodColor.rgb, bloodVis);
+	half bloodSpec = saturate(bloodVis / pPass.pCustom.vWeaponAttribs.z);
+	pPass.cSpecularMap = lerp(pPass.cSpecularMap, WeaponBloodSpecular, bloodSpec);
+	pPass.fGloss = lerp(pPass.fGloss, WeaponBloodGloss / 255, bloodSpec);
+#endif //%WEAPON
+
+#if %DIRT_SYSTEM
+	half4 dirtBloodSample = tex2D(DirtBloodMapSampler, pPass.IN.baseTC.xy);
+	half dirtSample = dirtBloodSample.g;
+	half bloodSample = dirtBloodSample.a;
+
+	//compute intensities
+	half dirtIntensity, bloodIntensity;
+	ComputeDirtBloodIntensity(dirtIntensity, bloodIntensity, dirtBloodSample, DirtBloodMaskSampler, pPass.IN.baseTC.xy);
+
+	//apply dirt
+	pPass.cDiffuseMap.xyz = lerp(pPass.cDiffuseMap.xyz, DirtColor, saturate(dirtSample * dirtIntensity));
+
+	//apply blood (on top)
+	pPass.cDiffuseMap.xyz = lerp(pPass.cDiffuseMap.xyz, BloodColor, saturate(bloodSample * bloodIntensity));
+
+	//and specularity (TODO: experimental)
+	pPass.cSpecularMap.rgb = lerp(pPass.cSpecularMap.rgb, DirtSpec, dirtIntensity * dirtSample);
+	pPass.cSpecularMap.rgb = lerp(pPass.cSpecularMap.rgb, BloodSpec, bloodIntensity * bloodSample);
+
+	pPass.cSpecularMap.rgb = saturate(pPass.cSpecularMap.rgb);
+#endif
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+void frag_custom_per_light( inout fragPass pPass, inout fragLightPass pLight )
+{
+	pLight.fNdotL = saturate(pLight.fNdotL);
+  
+	half3 cDiffuse = pLight.cDiffuse.xyz * DiffuseBRDF(pPass.vNormal.xyz, pPass.vView, pLight.vLight, pPass.fGloss, pLight.fNdotL);
+	half3 cSpecular = pLight.cSpecular.xyz * PhysicalBRDF(pPass.vNormal, pPass.vView, pLight.vLight, pPass.fGloss, pPass.cSpecularMap.rgb) * pLight.fNdotL;
+    
+	half3 cK = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter;
+
+	pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cK.xyz;
+	pPass.cSpecularAcc.xyz += cSpecular.xyz * cK.xyz;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// remove cAmbient, store in cAmbientAcc
+void frag_custom_ambient( inout fragPass pPass, inout half3 cAmbient)
+{    
+  pPass.cAmbientAcc.xyz += cAmbient.xyz;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#if %BLEND_WITH_TERRAIN
+half4 GetTerrainColor(sampler2D s, float2 terrainTC, float fTerrNdotL, float shadowOccl, float fSkyBr, float3 Ambient)
+{
+	half4 terrainInfo = tex2DTerrain(s, terrainTC);
+	
+	// restore original range
+  terrainInfo.rgb = sqrt(terrainInfo.rgb);
+	terrainInfo.xyz *= BaseTCMatrix[3];
+  terrainInfo.rgb*=terrainInfo.rgb;
+	//float fSkyAccess = SSAOVal;
+	// approximate terrain colour with lighting. baseColour * (diffuse + ambient)
+	terrainInfo.xyz = terrainInfo.xyz * (g_PS_SunColor.xyz*fTerrNdotL*(1-shadowOccl)*(terrainInfo.a*0.6666h+0.3333h) + Ambient); 
+	return terrainInfo;
+}
+#endif
+
+void frag_custom_end( inout fragPass pPass, inout half3 cFinal )
+{
+#if %BLEND_WITH_TERRAIN && %_RT_BLEND_WITH_TERRAIN_COLOR
+	float2 texCoords = pPass.IN.baseTC.zw;
+  half4 terrainColor = GetTerrainColor(TerrainBaseMapSampler, texCoords, 1, pPass.cNormalMapRT.w, OutdoorAOFragInfo.r, pPass.cDiffuseAccRT.xyz);
+  cFinal.xyz = TransformHSV(terrainColor.xyz, (pPass.cDiffuseMap.x * 2 - 1) * 60, pPass.cDiffuseMap.y * 2, pPass.cDiffuseMap.z * 2);
+#endif
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#include "fragLib.cfi"
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+half3 GetEmittance(fragPass pPass)
+{
+	// WH[TBa]: we must disable the emittance sampler when we use the slot for the dirt system
+#if %DIRT_SYSTEM
+	half4 emittanceMap = half4(0, 0, 0, 1);
+#else
+	half4 emittanceMap = GetTexture2D(emittanceMapSampler, pPass.IN.baseTC.xy);
+#endif
+
+#if %SNDUVS && %BLENDLAYER
+	// additional mask due to a blend layer using the second UVs
+	half blendLayerMask = tex2D(diffuseMap2Sampler, pPass.pCustom.vSecondTC.xy).a;
+	half blendLayerValue = GetLayerBlendingValue(BlendMapSampler, pPass.IN.baseTC.xy, 0, blendLayerMask, 0, 1);
+	
+	// WH[Kuba Holik]:
+	// This row is letting the ambers show only on places with high 2nd uvs alpha value and makes it evolve in time 
+	half2 randVal = pPass.pCustom.vSecondTC.xy;
+	emittanceMap.a = smoothstep((1 - blendLayerValue), 1, emittanceMap.a) * ((sin(AnimParams.w) + sin(AnimParams.w * 2)) * blendLayerValue * 0.1 + 0.9);
+	
+	// Here the color of the ambers is determined based on the mask. The higher the mask values the yellower the ambers gets
+	emittanceMap.rgb = half3(emittanceMap.a, saturate(emittanceMap.a - 0.5), 0);
+#endif
+	
+	// Increase the range of non-HDR textures:
+	//   AdjustLuminance(emittanceMap.rgb, pow(GetLuminance(emittanceMap.rgb), Gamma));
+	emittanceMap.rgb *= pow(max(GetLuminance(emittanceMap.rgb), 1e-6), EmittanceMapGamma - 1);
+	
+	// DEPRECATED: Just for backwards compatibility (up to 3.8.3)
+	emittanceMap.rgb *= emittanceMap.a;
+	
+	return GlowParams.xyz * emittanceMap.rgb;
+}
+
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+pixout IlluminationPS(geom2FragGeneral IN_ext)
+#else
+pixout IlluminationPS(vert2FragGeneral IN)
+#endif
+{
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+  vert2FragGeneral IN = IN_ext.IN;
+#endif
+
+  pixout OUT = (pixout)0;
+
+  fragPass pPass = (fragPass) 0;
+	
+	frag_unify(pPass, IN);
+
+	half3 emittance = half3(0, 0, 0);
+	
+#if %SNDUVS
+	pPass.pCustom.vSecondTC = IN.secondTC;
+#endif
+	
+	const bool bEmissive = GetLuminance(GlowParams.xyz) > 0;
+	if (bEmissive)
+	{
+		emittance = GetEmittance(pPass);
+	}
+	
+#if %_RT_HDR_MODE  // Deferred shading used
+	if (bEmissive && pPass.IN.Ambient.w == 1)
+	{
+		// Additive glow pass
+		OUT.Color.rgb = emittance;
+		return OUT;
+	}
+#endif
+
+#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+	// Random portion based on wrapping UVs
+	pPass.pCustom.vNumTexPartsInv = half2(NumTexParts, 1 / NumTexParts); // TODO: prepare this on CPU
+	pPass.pCustom.vBaseTCNoOffset = pPass.IN.baseTC.xy; // 'V' coord already divided by NumTexParts
+
+	half intTCPart = floor(pPass.IN.baseTC.x);
+	half randVal = fmod(floor(sin(intTCPart) * RandomValueScale + RandomValueOffset), NumTexParts);
+	pPass.IN.baseTC.y += randVal * pPass.pCustom.vNumTexPartsInv.y;
+	pPass.IN.bumpTC.y = pPass.IN.baseTC.y;
+#endif
+      
+  half4 cFinal = frag_shared_output(pPass);
+	
+	cFinal.rgb += emittance;
+	
+	HDROutput(OUT, cFinal, 1);
+
+  return OUT;
+}
+
+#include "IllumTess.cfi"
+
+//////////////////////////////// technique ////////////////
+
+technique General
+<
+  string Script =
+        "TechniqueZ=ZPass;"
+#if !%DECAL && !%SILHOUETTE_PARALLAX_OCCLUSION_MAPPING && !ENABLE_TESSELLATION
+				"TechniqueZPrepass=ZPrepass;"
+#endif
+        "TechniqueMotionBlur=MotionBlurPass;"
+        "TechniqueCustomRender=CustomRenderPass;"
+        "TechniqueEffectLayer=EffectLayerPass;"
+        "TechniqueShadowGen=ShadowGen;"
+        "TechniqueDebug=DebugPass;"
+>
+{
+	pass p0
+	{    
+		VertexShader = IlluminationVS() GeneralVS;
+#if ENABLE_TESSELLATION
+		HullShader   = IllumHS() GeneralHS;
+		DomainShader = IllumDS() GeneralDS;
+#endif
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+		GeometryShader = IlluminationGS() GeneralGS;
+#endif
+		PixelShader = IlluminationPS() GeneralPS;
+
+#if %DECAL
+		ZEnable = true;    
+		ZWriteEnable = false;    
+		ZFunc = LEqual;
+
+		CullMode = Back;        
+#else
+		ZEnable = true;    
+		ZWriteEnable = true;    
+		CullMode = Back;
+#endif        
+	}
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#if !%DECAL && !%SILHOUETTE_PARALLAX_OCCLUSION_MAPPING && !ENABLE_TESSELLATION
+	#include "CommonZPrePass.cfi"
+#endif
+
+#include "CommonZPass.cfi"
+#include "CommonMotionBlurPass.cfi"
+#include "CommonViewsPass.cfi"
+#include "CommonEffectLayerPass.cfi"
+#include "ShadowCommon.cfi"
+#include "CommonShadowGenPass.cfi"
+#include "CommonDebugPass.cfi"
+#if PCDX11
+	#include "MeshBaker.cfi"
+#endif
+
+/////////////////////// eof ///

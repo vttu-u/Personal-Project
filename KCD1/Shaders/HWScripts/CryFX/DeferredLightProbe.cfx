@@ -1,0 +1,147 @@
+// CRYENGINE Source Code File
+// Copyright 2001-2015 Crytek GmbH. All rights reserved.
+
+#include "Common.cfi"
+
+struct fragPassCustom
+{
+};
+
+struct fragLightPassCustom
+{
+};
+
+#include "ShadeLib.cfi"
+#include "PostEffectsLib.cfi"
+
+void frag_custom_per_light(inout fragPass pPass, inout fragLightPass pLight)
+{
+	half3 cDiffuse = pLight.cDiffuse.xyz * saturate(pLight.fNdotL);
+	half3 cK = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter;
+	pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cK.xyz;
+}
+
+#include "ShadowCommon.cfi"
+#include "TiledShading.cfi"
+
+float Script : STANDARDSGLOBAL
+<
+  string Script =
+           "NoPreview;"
+           "LocalConstants;"
+           "ShaderDrawType = Custom;"
+           "ShaderType = PostProcess;"
+>; 
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+float4 CameraFrontVector : PB_CameraFront;
+float4 LightProbeParams0; // xyz - probe camOffset, w - probe scale
+float4 LightProbeParams1; // x - debug draw, w - time
+
+//#define BOX_NORMALS
+#define SPHERE_NORMALS
+
+pixout DeferredLightProbePS(vtxOutWPOS IN)
+{
+	pixout OUT = (pixout) 0;
+
+#ifdef BOX_NORMALS
+	// box version world normals
+	const int NUM_DIRS = 5;
+	half3 dirs[NUM_DIRS] =
+	{
+		half3(-1, 0, 0),
+		half3(+1, 0, 0),
+		half3( 0,-1, 0),
+		half3( 0,+1, 0),
+		half3( 0, 0,+1)
+	};
+
+	int dirIndex = (int)(IN.baseTC.x * (NUM_DIRS - 0.0001));
+	half3 vNormalWS = dirs[dirIndex];
+#endif
+
+#ifdef SPHERE_NORMALS
+	// sphere version world normals	
+	half amountToSkip = 0.5;
+	half theta = IN.baseTC.x * 2 * PI;
+	half phi = amountToSkip + IN.baseTC.y * (PI - 2 * amountToSkip);  // don't unwrap poles	
+
+	half3 vNormalWS;
+	vNormalWS.x = sin(phi) * cos(theta);
+	vNormalWS.y = sin(phi) * sin(theta);
+	vNormalWS.z = cos(phi);
+#endif
+
+	// WH[Woody]: forward tiled shading used to compute current lighting on players position
+	fragPass pPass = (fragPass) 0;
+	pPass.IN.screenProj = half4(IN.baseTC.xy, 0, 1);
+	pPass.vNormal.xyz = vNormalWS;
+	pPass.bRefractionMap = true; // disable svoti, until we know how to use it
+
+	bool applyProbes = true;
+	bool applyNonProbes = true;
+	bool applySun = true;
+
+#if %_RT_SAMPLE0
+	// debug viz. of each part
+	if(LightProbeParams1.x == 4)
+	{
+		applyNonProbes = false;
+		applySun = false;
+	}
+	else
+	if(LightProbeParams1.x == 5)
+	{
+		applyProbes = false;
+		applySun = false;
+	}
+	else
+	if(LightProbeParams1.x == 6)
+	{
+		applyProbes = false;
+		applyNonProbes = false;
+	}
+#endif
+
+	// Note: Area lights are disabled on XBO and PS4, so do not count with them at all to have just one stealth settings and tweaks
+
+	// The light probe for the sun must be in front of camera for correct shadows.
+	pPass.IN.vView = half4(-CameraFrontVector.xyz * 0.2 + vNormalWS * 0.1, 1); // view space pixel pos, forming a volume (box or sphere) in front of camera
+	TiledForwardShading(pPass, true, applyProbes, false, false, applySun, false);
+
+	// The light probe for other lights and env. probes could be around camera
+	pPass.IN.vView = half4(vNormalWS * 0.15, 1); // view space pixel pos, forming a volume (box or sphere) in front of camera
+	TiledForwardShading(pPass, true, false, applyNonProbes, false, false, false);
+
+#if %_RT_SAMPLE0
+	if(LightProbeParams1.x == 3)
+	{
+		// normals debug draw
+		OUT.Color.xyz = vNormalWS.xyz * 0.5 + 0.5;
+	}
+	else
+	{
+		// full color render debug draw
+		OUT.Color.xyz = max((pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz), 0);
+	}
+#else
+	// final result must be luminance
+	OUT.Color.xyz = max((GetLuminance(pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz)), 0);
+#endif
+
+	return OUT;
+}
+
+technique DeferredLightProbe
+{
+  pass p0
+  {
+    VertexShader = BaseWPOSVS() DeferredLightPassVS;
+    PixelShader = DeferredLightProbePS() DeferredLightPassPS;
+    CullMode = None;        
+  }
+}
+

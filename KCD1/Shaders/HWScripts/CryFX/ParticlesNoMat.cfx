@@ -1,0 +1,52 @@
+// CRYENGINE Source Code File
+// Copyright 2001-2015 Crytek GmbH. All rights reserved.
+
+#include "Common.cfi"
+#include "ParticleVT.cfi"
+#include "ModificatorVT.cfi"
+#include "ShadeLib.cfi"
+#include "LightPropagationVolumes.cfi"
+#include "LightVolumes.cfi"
+#include "ParticlesShadowPass.cfi"
+
+float Script : STANDARDSGLOBAL
+<
+  string Script =
+           "NoPreview;"
+           "ShaderDrawType = Light;"
+           "ShaderType = Particle;"
+>;
+
+sampler2D diffuseSamplerAniso = sampler_state
+{
+  Texture = $FromObj;
+  MinFilter = ANISOTROPIC;
+  MagFilter = ANISOTROPIC;
+  MipFilter = ANISOTROPIC;
+  AnisotropyLevel = 16;
+  sRGBLookup = true;
+};
+
+sampler2D diffuseSampler = sampler_state
+{
+  Texture = $FromObj;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = LINEAR;
+  sRGBLookup = true;
+};
+
+samplerCUBE diffuseCMSampler = sampler_state
+{
+  Texture = $FromRE0;
+  AddressU = Clamp;
+  AddressV = Clamp;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = NONE;
+};
+
+half4 FromObjSB[2] : PB_FromObjSB;
+
+
+#include "Particles.cfi"

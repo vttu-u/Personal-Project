@@ -1,0 +1,333 @@
+// CRYENGINE Source Code File
+// Copyright 2001-2015 Crytek GmbH. All rights reserved.
+
+ #define MAX_BONES 768
+ #define MAX_NUM_BONES_PER_GROUP 250
+ #define MAX_NUM_BONES_PER_GROUP_WITH_MB 125
+
+//============================================================================
+//=== Uniform parameters =====================================================
+
+// Parameter semantic prefixes:
+// PF - Per-Frame
+// PB - Per-Batch
+// PI - Per-Instance
+// PM - Per-Material
+// PL - Per-Light group
+
+// Vertex shader parameters range:
+// c0-c3, c8-c28 = PB, PI
+// c4-c7   = PL
+// c8-c15  = PM (tweakables)
+// c29-c34 = PF
+// c40-c255 = Skinning, Instancing, etc
+
+#define VS_REG_PM_X c0
+
+#define VS_REG_PM_0 c0
+#define VS_REG_PM_1 c1
+#define VS_REG_PM_2 c2
+#define VS_REG_PM_3 c3
+#define VS_REG_PM_4 c4
+#define VS_REG_PM_5 c5
+#define VS_REG_PM_6 c6
+#define VS_REG_PM_7 c7
+#define VS_REG_PM_8 c8
+#define VS_REG_PM_9 c9
+#define VS_REG_PM_10 c10
+#define VS_REG_PM_11 c11
+#define VS_REG_PM_12 c12
+
+#define VS_REG_PB_0 c0
+#define VS_REG_PB_1 c1
+#define VS_REG_PB_2 c2
+#define VS_REG_PB_3 c3
+#define VS_REG_PB_4 c4
+#define VS_REG_PB_5 c5
+#define VS_REG_PB_6 c6
+#define VS_REG_PB_7 c7
+#define VS_REG_PB_8 c8
+#define VS_REG_PB_9 c9
+#define VS_REG_PB_10 c10
+
+//=============================================================================
+// Pixel shader parameters range:
+// c0-c11  = PL
+// c12-c38 = PM (channel's scale & bias) WH[Woody]: removed as unused to free some memory
+// c39-c51 = PM (Light material)
+// c52-c61 = PM (tweakables), PI, PB
+// c62-67 = PF
+
+#define PS_REG_PM_X c0
+
+#define PS_REG_PM_0 c0
+#define PS_REG_PM_1 c1
+#define PS_REG_PM_2 c2
+
+#define PS_REG_PM_3 c3
+#define PS_REG_PM_4 c4
+#define PS_REG_PM_5 c5
+#define PS_REG_PM_6 c6
+#define PS_REG_PM_7 c7
+#define PS_REG_PM_8 c8
+#define PS_REG_PM_9 c9
+#define PS_REG_PM_10 c10
+#define PS_REG_PM_11 c11
+#define PS_REG_PM_12 c12
+
+/////////////////////////////////////////
+//bzapotocky: additional registers!!!
+/////////////////////////////////////////
+#define PS_REG_PM_13 c13
+#define PS_REG_PM_14 c14
+#define PS_REG_PM_15 c15
+#define PS_REG_PM_16 c16
+#define PS_REG_PM_17 c17
+#define PS_REG_PM_18 c18
+#define PS_REG_PM_19 c19
+#define PS_REG_PM_20 c20
+#define PS_REG_PM_21 c21
+#define PS_REG_PM_22 c22
+#define PS_REG_PM_23 c23
+#define PS_REG_PM_24 c24
+#define PS_REG_PM_25 c25
+#define PS_REG_PM_26 c26
+/////////////////////////////////////////
+	
+
+#define PS_REG_PB_0 c0
+#define PS_REG_PB_1 c1
+#define PS_REG_PB_2 c2
+#define PS_REG_PB_3 c3
+#define PS_REG_PB_4 c4
+#define PS_REG_PB_5 c5
+#define PS_REG_PB_6 c6
+#define PS_REG_PB_7 c7
+#define PS_REG_PB_8 c8
+#define PS_REG_PB_9 c9
+ 
+#define GS_REG_PM_0 c0
+#define GS_REG_PM_X c0
+
+#define DS_REG_PM_X c0
+   
+// Vertex shader parameters
+float4x4 vpMatrix       : PI_ViewProjection   < vsregister = c0; >;
+float3x4 ObjWorldMatrix : SI_ObjMatrix        < vsregister = c0; >;
+float4 BendInfo         : SI_BendInfo         < vsregister = c3; >;
+float4 TessParams       : PI_TessParams;      //x = Tessellation factor, y = Displacement factor
+
+#if %TEMP_VEGETATION
+	half4 AmbientObjectCol : SI_ObjectAmbColComp < vsregister = c4; >;  //x=Ambient.w, y=ObjColor.w, z = 0, w = render quality
+#endif
+
+half4 AmbientOp         : SI_AmbientOpacity   < vsregister = c5; >;
+
+half4 MatDifColor  : PM_MatDiffuseColor  < psregister = PS_REG_PM_0; vsregister = VS_REG_PM_0; gsregister = GS_REG_PM_0; >;
+half4 MatSpecColor : PM_MatSpecularColor < psregister = PS_REG_PM_1; vsregister = VS_REG_PM_1; >;
+
+half4 Ambient      : PI_Ambient       < psregister = PS_REG_PB_9; vsregister = c6 >; // WH[Woody]: c6 instead of c3 that is used by BendInfo
+
+//=============================================================================
+//=== Global constants ========================================================
+
+// !!! Be careful to avoid overlapping of global registers with any other PB/PI registers used in ALL shaders !!!
+
+#define VS_REG_VIEW_PROJ_MATR  c0
+#define VS_REG_SUN_LIGHT_DIR   c4
+#define VS_REG_SKY_COLOR       c5
+#define VS_REG_WORLD_VIEW_POS  c6
+#define VS_REG_SCREEN_SIZE     c7
+#define VS_REG_ANIMGEN_PARAMS  c8
+#define VS_REG_NEAR_FAR_DIST   c9
+#define VS_REG_VIEW_PROJ_ZERO_MATR c10
+#define VS_REG_FRUSTUM_PLANE_EQUATION c14
+#define VS_SHADOW_LIGHT_POS    c18
+#define VS_SHADOW_VIEW_POS     c19
+#define VS_REG_TESS_INFO       c20
+#define VS_REG_HPOS_SCALE       c21
+
+#define VS_REG_SKIN_DATA       c0
+#define VS_REG_INSTANCE_DATA   c0
+#define VS_REG_NOISE_TABLE     c0
+
+#define PS_REG_SKY_COLOR       c0
+#define PS_REG_SUN_COLOR       c1
+#define PS_REG_SUN_LIGHT_DIR   c2  
+#define PS_REG_FOG_COLOR       c3
+
+#define GS_REG_VIEW_PROJ_MATR  c0
+#define GS_REG_NEAR_FAR_DIST   c4
+#define GS_REG_WORLD_VIEW_POS  c5
+#define GS_REG_VIEW_PROJ_ZERO_MATR  c6
+#define GS_REG_HPOS_SCALE      c10
+
+#define PS_PROJ_RATIO_NEAREST_SCALED	c221
+#define PS_REG_DEPTH_FACTOR    c222
+#define PS_REG_PROJ_RATIO      c223
+
+#define VS_SG_REG_FRUSTRUM     c0
+#define PS_SG_REG_FRUSTRUM     c0
+
+#define VS_SG_REG_ShadowMatr0  c2
+#define VS_SG_REG_ShadowMatr1  c6
+#define VS_SG_REG_ShadowMatr2  c10
+#define VS_SG_REG_ShadowMatr3  c14
+
+// .x = 1.0f / (fogEnd - fogStart)
+// .y = fogEnd / (fogEnd - fogStart)
+float4 g_VS_WorldViewPos  : PF_CameraPos < vsregister = VS_REG_WORLD_VIEW_POS; dsregister = VS_REG_WORLD_VIEW_POS; hsregister = VS_REG_WORLD_VIEW_POS; gsregister = GS_REG_WORLD_VIEW_POS; >;
+float4 g_VS_ScreenSize : PF_ScreenSize < vsregister = VS_REG_SCREEN_SIZE; dsregister = VS_REG_SCREEN_SIZE; hsregister = VS_REG_SCREEN_SIZE; >;
+float4 g_VS_HPosScale : PF_HPosScale < vsregister = VS_REG_HPOS_SCALE; dsregister = VS_REG_HPOS_SCALE; hsregister = VS_REG_HPOS_SCALE; gsregister = GS_REG_HPOS_SCALE;  >;
+float4 g_VS_AnimGenParams < vsregister = VS_REG_ANIMGEN_PARAMS; > = { PF_time 2.0, PF_time 0.5, PF_time 1.0, PF_time 0.125};
+float4 g_VS_NearFarClipDist	: PF_NearFarDist < vsregister = VS_REG_NEAR_FAR_DIST; dsregister = VS_REG_NEAR_FAR_DIST; gsregister = VS_REG_NEAR_FAR_DIST; >;
+float4 g_VS_SkyColor        : PF_SkyColor < vsregister = VS_REG_SKY_COLOR; >;
+float4 g_VS_SunLightDir : PF_SunDirection < vsregister = VS_REG_SUN_LIGHT_DIR; dsregister = VS_REG_SUN_LIGHT_DIR; hsregister = VS_REG_SUN_LIGHT_DIR; gsregister = VS_REG_SUN_LIGHT_DIR; csregister = VS_REG_SUN_LIGHT_DIR; >;
+float4x4 g_VS_ViewProjMatr : PF_ViewProjMatrix < vsregister = VS_REG_VIEW_PROJ_MATR; dsregister = VS_REG_VIEW_PROJ_MATR; hsregister = VS_REG_VIEW_PROJ_MATR; gsregister = GS_REG_VIEW_PROJ_MATR; >;
+float4x4 g_VS_ViewProjZeroMatr : PF_ViewProjZeroMatrix < vsregister = VS_REG_VIEW_PROJ_ZERO_MATR; dsregister = VS_REG_VIEW_PROJ_ZERO_MATR; gsregister = GS_REG_VIEW_PROJ_ZERO_MATR; >;
+float4x4 g_VS_FrustumPlaneEquation : PF_FrustumPlaneEquation < vsregister = VS_REG_FRUSTUM_PLANE_EQUATION; hsregister = VS_REG_FRUSTUM_PLANE_EQUATION; >;
+float4   g_VS_ShadowLightPos : PF_ShadowLightPos < vsregister = VS_SHADOW_LIGHT_POS; hsregister = VS_SHADOW_LIGHT_POS; dsregister = VS_SHADOW_LIGHT_POS; >;
+float4   g_VS_ShadowViewPos : PF_ShadowViewPos < vsregister = VS_SHADOW_VIEW_POS; hsregister = VS_SHADOW_VIEW_POS; dsregister = VS_SHADOW_VIEW_POS; >;
+float4   g_VS_TessInfo : PF_TessInfo < vsregister = VS_REG_TESS_INFO; hsregister = VS_REG_TESS_INFO; dsregister = VS_REG_TESS_INFO; >; // x - triangle size, y - disp. height factor, z - min dist, w - max dist
+
+float4 g_PS_DepthFactor : PF_DepthFactor < psregister = PS_REG_DEPTH_FACTOR; >;
+float4 g_PS_NearestScaled : PF_NearestScaled < psregister = PS_PROJ_RATIO_NEAREST_SCALED; >;
+float4 g_PS_ProjRatio : PF_ProjRatio < psregister = PS_REG_PROJ_RATIO; csregister = PS_REG_PROJ_RATIO; >;
+half4 g_PS_FogColor : PF_FogColor < psregister = PS_REG_FOG_COLOR; >;
+half4 g_PS_SunColor : PF_SunColor < psregister = PS_REG_SUN_COLOR; >;
+half4 g_PS_SkyColor : PF_SkyColor < psregister = PS_REG_SKY_COLOR; >;
+float4 g_PS_SunLightDir : PF_SunDirection < psregister = PS_REG_SUN_LIGHT_DIR; >;
+#define PS_HDR_RANGE_ADAPT_MAX g_PS_SunLightDir.w
+
+cbuffer CB_SkinQuat_Cur : register(b9)
+{
+	float2x4 _g_SkinQuat_Cur[MAX_BONES];
+};
+cbuffer CB_SkinQuat_Prev : register(b10)
+{
+	float2x4 _g_SkinQuat_Prev[MAX_BONES];
+};
+float4 _g_InstData[16] <vsregister = VS_REG_INSTANCE_DATA;>;
+
+//==========================================================================================
+// Frequently used parameters
+
+float4 FogInfo              : PB_Fog;
+half4 AvgFogVolumeContrib	: PI_AvgFogVolumeContrib;
+float4 PS_NearFarClipDist   : PB_NearFarDist;
+float4 PS_WorldViewPos      : PB_CameraPos;
+float4 PS_ScreenSize        : PB_ScreenSize;
+half4 AlphaTest            : PI_AlphaTest;		// .w=AlphaTest value, .x=GBuffer value(0..1)
+half4 PBAlphaTest          : PB_AlphaTest;		// .w=AlphaTest value, .x=GBuffer value(0..1)
+float3 CamFrontVector_POM   : PB_CameraFront;
+float4 ResInfoDiffuse       : PB_ResInfoDiffuse;
+float4 ResInfoBump          : PB_ResInfoBump;
+float4 PS_HPosScale         : PB_HPosScale;
+float4 PS_ZRange;
+float4 DetailParams : PB_DetailParams;
+float4 SilPomDetailParams : PB_SilPomDetailParams;
+
+float3 vSkinPrecisionOffset = { PB_ObjVal[0], PB_ObjVal[1], PB_ObjVal[2] };
+
+// WH[Woody]: we don't need 8 weights
+//float4 fSkinningExtraWeights : PB_SkinningExtraWeights;
+
+// Deprecated parameters
+float4 ViewPos              : PI_OSCameraPos;
+
+#if FEATURE_SPI_CONSTANT_BUFFERS
+
+#if !FEATURE_SPI_INDEXED_CB
+	cbuffer CBStaticPerInst : register(b8)
+	{
+		float3x4	SPIObjWorldMat;
+		float4    SPIBendInfo;
+		float4		SPIRainLayerParams;
+		float4		SPIVertexAO;
+		float4		SPIAlphaTest;
+	};
+#else
+	cbuffer CBStaticPerInst : register(b8)
+	{
+		struct
+		{
+			float3x4	SPIObjWorldMat;
+			float4    SPIBendInfo;
+			float4		SPIRainLayerParams;
+			float4		SPIVertexAO;
+			float4		SPIAlphaTest;
+		} SPI[128];  // Must match SPI_NUM_INSTS_PER_CB in  DriverD3D.h
+	};
+
+	cbuffer CBIndirectPerInst : register(b11)
+	{
+		uint4 SPIIndex;
+	}
+#endif
+
+#endif
+
+float3x4 Get_SPI_ObjWorldMat()
+{
+#if FEATURE_SPI_CONSTANT_BUFFERS
+	#if FEATURE_SPI_INDEXED_CB
+		return SPI[SPIIndex.x].SPIObjWorldMat;
+	#else
+		return SPIObjWorldMat;
+	#endif
+#else 
+	return ObjWorldMatrix;
+#endif
+}
+
+float4 Get_SPI_BendInfo()
+{
+#if FEATURE_SPI_CONSTANT_BUFFERS
+	#if FEATURE_SPI_INDEXED_CB
+		return SPI[SPIIndex.x].SPIBendInfo;
+	#else
+		return SPIBendInfo;
+	#endif
+#else
+	return BendInfo;
+#endif
+}
+
+float4 Get_SPI_RainLayerParams()
+{
+#if FEATURE_SPI_CONSTANT_BUFFERS
+	#if FEATURE_SPI_INDEXED_CB
+		return SPI[SPIIndex.x].SPIRainLayerParams;
+	#else
+		return SPIRainLayerParams;
+	#endif
+#else
+	return g_RainLayerParams;
+#endif
+}
+
+float4 Get_SPI_VertexAO()
+{
+#if FEATURE_SPI_CONSTANT_BUFFERS
+	#if FEATURE_SPI_INDEXED_CB
+		return SPI[SPIIndex.x].SPIVertexAO;
+	#else
+		return SPIVertexAO;
+	#endif
+#else
+	return g_VertexAO;
+#endif
+}
+
+float4 Get_SPI_AlphaTest()
+{
+#if FEATURE_SPI_CONSTANT_BUFFERS
+	#if FEATURE_SPI_INDEXED_CB
+		return SPI[SPIIndex.x].SPIAlphaTest;
+	#else
+		return SPIAlphaTest;
+	#endif
+#else
+	return AlphaTest;
+#endif
+}

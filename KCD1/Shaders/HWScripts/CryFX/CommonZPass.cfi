@@ -1,0 +1,1132 @@
+// CRYENGINE Source Code File
+// Copyright 2001-2015 Crytek GmbH. All rights reserved.
+
+
+// Todo for refactor phases:
+//  - Rename to GBufferPass
+//	- All shared functionality should be extrated into outside functions, reuse on regular passes
+//	- eg: Decal, Detail Mapping, BlendLayer, etc
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+vert2geomZ Common_ZPassVS(app2vertGBuffer IN_common)
+#else
+vert2fragZ Common_ZPassVS(app2vertGBuffer IN_common)
+#endif
+{
+  vert2fragZ OUT = (vert2fragZ)0;
+
+  app2vertGBuffer IN = IN_common;
+#if %TEMP_TERRAIN
+  IN.vertCommon.Position.z = IN_common.vertCommon.baseTC.x;
+#endif
+
+  streamPos vertPassPos = (streamPos)0;
+  streamPos_FromGBuffer(IN, vertPassPos);
+	streamPos vertPassPosPrev = (streamPos) vertPassPos;
+
+#if %BILLBOARD_ATLAS
+	// get the inst matrix before its cleared by bb z quad modifier
+	Matrix_Inst_General(vertPassPos, true);
+	half3 bbInstNorm = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[2].xyz);
+#endif
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+	const float3 SilPomDispl = SilPomDisplacement * TangNormal(IN.vertCommon.Tangent, IN.vertCommon.Binormal);
+	vertPassPos.Position.xyz += SilPomDispl * -HeightBias;
+#endif
+
+#if %TEMP_TERRAIN
+  float4 HPosition = Pos_VS_Terrain(0.001f, g_VS_ViewProjZeroMatr, vertPassPos);
+#else  
+
+  float4 HPosition = Pos_VS_General(g_VS_ViewProjZeroMatr, vertPassPos);  
+
+#endif
+
+#if %_RT_MOTION_BLUR && !%_RT_ALPHABLEND
+	vertPassPosPrev.PositionCurr = vertPassPos.Position;
+	OUT.HPosPrev.xyz = HPosToScreenTC( Pos_Prev_VS_General(g_VS_ViewProjZeroMatr, vertPassPosPrev) ).xyw;
+#endif
+
+	float3 vPos = vertPassPos.WorldPos.xyz;
+
+#if ENABLE_TESSELLATION && !%_RT_NO_TESSELLATION
+	//relative position
+	OUT.vView.xyz = vPos.xyz;
+	OUT.vNormal.xyz = normalize(mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.Normal.xyz));
+#else
+	OUT.HPosition = HPosition;
+#endif
+
+#if !%_RT_OBJ_IDENTITY
+  vPos += g_VS_WorldViewPos.xyz;
+#endif
+	
+  #if !%TEMP_TERRAIN
+    float3 worldTangentS = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[0]);
+    float3 worldTangentT = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[1]);
+    float3 worldTangentN = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[2]);
+	
+
+		#if !%BLENDLAYER // if we use world mapping, and blendlayer we want to keep model tangent space here, 
+		
+			#ifdef %_TT_TEXCOORD_GEN_WORLD
+			{
+				// world mapping needs neutral tangent space
+				vertPassPos.Tangent = float4(1, 0, 0, -1);
+				vertPassPos.Binormal = float4(0, -1, 0, 1);
+
+				worldTangentS = float3(1, 0, 0);
+				worldTangentT = float3(0, -1, 0);
+//				worldTangentN = float3(0, 0, 1); // [WH] RZ had to comment this out, to keep model normal for TS calculations in PS. In fact it this solved a lot of issues with POM. So maybe sometimes we can use world mapping without PS calculated TS, because this looks very similar.
+					
+			}
+			#endif
+			
+		
+		#endif 
+
+
+    float4 baseTC = vertPassPos.baseTC;  
+
+	
+    ////////////////////////////////////////////////////////////////////////////////////////////////
+    // Output uv coordinates
+	#if %_RT_DECAL_TEXGEN_2D 
+		float3 DistAtten;
+		_TCModifyDecal( vertPassPos, baseTC, DistAtten );
+	#endif 
+		
+		_TCModify(baseTC, OUT.baseTC, vertPassPos.Position, float4(vertPassPos.WorldPos.xyz + g_VS_WorldViewPos.xyz, 1.0), vertPassPos.ObjToTangentSpace[2], TS_DIFFUSE);
+	#if %DECAL && !%_TT_TEXCOORD_PROJ
+		OUT.baseTC.zw = baseTC.xy;
+	#endif
+	
+	#if !%BLENDLAYER
+		#ifdef %_TT_TEXCOORD_GEN_WORLD
+		{
+			// WH [RZ] in case of world mapping, from absolute vertex position substract object world position rouned up to whole numbers. should make UVs look the same but suitable for TS calculations
+			OUT.baseTC.xy = OUT.baseTC.xy - ceil(mul(half4((vertPassPos.InstMatrix[0].w + g_VS_WorldViewPos.x), -(vertPassPos.InstMatrix[1].w + g_VS_WorldViewPos.y), 0, 0), _TCMMatrix));
+		}
+		#endif
+	#endif	
+	
+    #if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+      OUT.baseTC.xy *= SilPomDetailParams.xy;
+    #endif
+
+		float4 fAlphaTest = 0.0f;
+    #if %_RT_ALPHATEST || %_RT_DISSOLVE
+      #if %_RT_DISSOLVE
+        // For dissolve and instancing, we use PI_AlphaTest
+        fAlphaTest = Get_SPI_AlphaTest();
+        #if %_RT_INSTANCING_ATTR
+          {
+            float4 baseTC;
+            #fetchinst (baseTC = IN.InstAlphaTest, vertPassPos.nInstance);
+            fAlphaTest = baseTC;
+          }
+        #endif
+      #else
+        // For regular materials using alpha test, we use PB_AlphaTest
+        fAlphaTest = Get_SPI_AlphaTest();
+      #endif
+      OUT.baseTC.wz = fAlphaTest.wx;
+      #if %LEAVES
+				OUT.baseTC.w = ParallelOpacityFalloff(vertPassPos.WorldPos.xyz, worldTangentN.xyz, CapOpacityFalloff, fAlphaTest.w);
+      #endif
+    #endif
+
+    ////////////////////////////////////////////////////////////////////////////////////////////////
+    // Output tangents
+
+		OUT.vNormalWS = float4(worldTangentN.xyz, fAlphaTest.y); // w= dissolve out sign
+
+	  #if !%GRASS
+		  OUT.vTangent = float4(worldTangentS, vertPassPos.Tangent.w); 
+		  OUT.vBinormal.xyz = worldTangentT;
+	  #endif
+
+		////////////////////////////////////////////////////////////////////////////////////////////////
+		// Output color
+		
+		#if (%VERTCOLORS || %BLENDLAYER) && !%SNDUVS && !%BILLBOARD_ATLAS
+			OUT.Color = vertPassPos.Color;
+			// WH[Woody]: we no longer want to manually colorize vegetation by AO in vertex color (collides with SVOTI). Especially with compressed merged meshes	
+		#endif
+
+		////////////////////////////////////////////////////////////////////////////////////////////////
+		// Output blend with terrain color params
+
+		#if %TEMP_VEGETATION && %_RT_BLEND_WITH_TERRAIN_COLOR
+			float fCameraDistance = length(g_VS_WorldViewPos.xyz - vPos.xyz);
+			float fBlendFactor =  saturate( BlendTerrainCol + (fCameraDistance/ (BlendTerrainColInfo.w-BlendTerrainColInfo.w*BlendTerrainColDist)) );
+			fBlendFactor*=fBlendFactor;
+			OUT.terrainParams0.xyz = float3(BlendTerrainColInfo.zz*vPos.yx+BlendTerrainColInfo.xy, fBlendFactor);
+		#endif
+		#if %SNDUVS
+  		// decode UV baked into vertex color
+			float2 uvDecVals = float2(256.0 / 257.0, 1 / 257.0);
+			OUT.secondTC.x = dot(vertPassPos.Color.gr, uvDecVals);
+			OUT.secondTC.y = dot(vertPassPos.Color.ab, uvDecVals);
+
+			OUT.secondTC.xy *= half2(SndUVsTileU,SndUVsTileV);
+		#endif
+
+		#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+			OUT.baseTC.y /= NumTexParts;
+		#endif
+	
+  #else
+
+    // Output terrain related data. Terrain is separated into 2 diferent passes (base and detail layers)
+		// Sector texture coordinates
+		OUT.terrainParams0.xy = float2( dot(float4(0, BaseTCMatrix[0], 0, BaseTCMatrix[1]), float4(vPos.xyz, 1)), 
+																		dot(float4(BaseTCMatrix[0], 0, 0, BaseTCMatrix[2]), float4(vPos.xyz, 1)) );
+
+			OUT.coarseTC.xy = vPos.xy * SecondPassUVScale;
+			
+		#if %TERRAIN_COARSE_MAP
+			OUT.coarseTC.zw = vPos.xy * CoarseMapScale;
+		#endif
+
+
+    // Detail layers
+    #if %_RT_ALPHABLEND
+      float4 tcLayer;
+
+      float3 vDiffPos = vPos;
+      vDiffPos.xy -= LayerTexGen[3].xy;
+
+      tcLayer.xy = mul((float2x3)LayerTexGen, vDiffPos);
+      tcLayer.z = 0;
+      tcLayer.w = vertPassPos.Position.w;
+
+      float4 baseTC;
+      _TCModify(tcLayer, baseTC, vertPassPos.Position, vertPassPos.Normal, TS_DIFFUSE);
+      OUT.baseTC.xy = baseTC.xy;
+
+      // get tangent space info from texgen parameters
+      float3 Tangent = normalize(LayerTexGen[0].xyz);
+      float3 Binormal = normalize(LayerTexGen[1].xyz);
+
+      // project tangent and binormal to plane perpendicular to the normal
+      Tangent-=dot(Tangent,vertPassPos.Normal)*vertPassPos.Normal;
+      Binormal-=dot(Binormal,vertPassPos.Normal)*vertPassPos.Normal;
+      Tangent=normalize(Tangent);
+      Binormal=normalize(Binormal);
+
+      float4 Color = vertPassPos.Color;           
+      if (Color.g > 127.f/255.f)
+        Color.g -= 128.f/255.f;
+
+			float fWeight = saturate(1 - abs(Color.g*255 - LayerTexGen[2].w));	// saturate needed for dx10 HDR
+
+      float3 NormalAbs = abs(vertPassPos.Normal.xyz); 
+      if(NormalAbs.x>=NormalAbs.y && NormalAbs.x>=NormalAbs.z)
+        fWeight *= LayerTexGen[2].x;
+      else
+      if(NormalAbs.y>=NormalAbs.x && NormalAbs.y>=NormalAbs.z)
+        fWeight *= LayerTexGen[2].y;
+      else
+        fWeight *= LayerTexGen[2].z;
+
+      
+      float fDist = length(vPos.xyz - g_VS_WorldViewPos.xyz);
+
+			// later used for terrain blending
+			OUT.terrainParams0.z = fDist;
+
+      fDist = pow(min(fDist/max(0.001, LayerTexGen[0].w), 1), 4);
+      OUT.vTangent.w =  fWeight * (1-fDist);
+
+      OUT.vTangent.xyz = Tangent.xyz;    
+      OUT.vBinormal.xyz = Binormal;
+      OUT.vNormalWS.xyz = vertPassPos.Normal;
+    #else
+			// base terrain
+			OUT.baseTC = vertPassPos.baseTC;
+      OUT.vNormalWS.xyz = vertPassPos.Normal;
+			OUT.terrainParams0.z = length(vPos.xyz - g_VS_WorldViewPos.xyz);
+	#endif
+
+  #endif
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING || %PARALLAX_OCCLUSION_MAPPING || %OFFSET_BUMP_MAPPING || %_RT_ALPHABLEND || %TEMP_EYES || %LEAVES || %GRASS
+  OUT.viewTS.xyz = vPos.xyz - g_VS_WorldViewPos.xyz;
+#endif
+
+#if %CLIP_BY_VERTEX_COLOR
+	OUT.baseTC.w += max(0, ClipControl - vertPassPos.Color.g);
+#endif
+
+#if %BILLBOARD_ATLAS
+	OUT.vBillboardAtlasProps.xyz = g_VS_WorldViewPos.xyz - vPos.xyz;
+	OUT.vBillboardAtlasProps.w = -atan2(bbInstNorm.x, bbInstNorm.y);
+#endif
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+	vert2geomZ OUT_ext = (vert2geomZ) 0;
+	OUT_ext.IN = OUT;
+
+	{
+		streamPos vertPassPosTmp = vertPassPos;
+		vertPassPosTmp.Position.xyz += SilPomDispl;
+
+		const float3 vPosExtr = mul(vertPassPosTmp.InstMatrix, vertPassPosTmp.Position).xyz;
+
+		OUT_ext.viewExtr = mul(float3x3(worldTangentS, worldTangentT, worldTangentN), vPosExtr.xyz);
+		OUT_ext.hPosExtr = Pos_VS_General(g_VS_ViewProjZeroMatr, vertPassPosTmp);
+
+		OUT_ext.wsDirPos = vPos - g_VS_WorldViewPos.xyz;
+		OUT_ext.wsDirPosExtr = vPosExtr;
+	}
+
+	return OUT_ext;
+#else
+  return OUT;
+#endif
+}
+
+///////////////// geometry shaders //////////////////
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+[maxvertexcount(9)]
+void Common_ZPassGS(triangle vert2geomZ In[3], inout TriangleStream<geom2fragZ> OutStream)
+{
+	EmitPrismZ(In[0], In[1], In[2], OutStream);
+}
+#endif
+
+///////////////// pixel shaders //////////////////
+
+half GetBlendedHeight(float2 uv, half blendLayerFactor, in float blendLayer2Tiling)
+{
+#if !%SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+		half h = GetTexture2D(heightMapSampler, uv).r;
+	#if %BLENDLAYER
+		half h2 = GetTexture2D(HeightMap2Sampler, uv * blendLayer2Tiling).r;
+		
+		h += blendLayerFactor * (h2 - h);
+		//h=h2;
+	#endif
+#else
+	half h = GetTexture2DLod(heightMapSampler, float4(uv, 0, 0)).r; // TODO: find way to compute lod without gradients as they cause pixel artifacts at fin / shell transition
+#endif
+	return h;
+}
+
+void ApplyDirtAndBlendLayer(vert2fragZ IN, half blendFac, inout half3 diffCol, inout half3 specCol)
+{
+#if %BLENDLAYER
+	// Deprecated. Should be unified and behave like a regular material post C3.
+	half4 diffuseMap2 = GetTexture2D(BlendLayerSampler, IN.baseTC.xy * BlendLayer2Tiling);
+	
+	diffCol = lerp( diffCol, diffuseMap2.rgb, blendFac );
+	specCol = lerp( specCol, BlendLayer2Specular, blendFac );
+#endif
+}
+
+void ApplyTerrainColor(vert2fragZ IN, inout half3 diffCol, inout half3 specCol, inout half3 NormalWorld)
+{
+#if %TEMP_TERRAIN
+
+	#if %_RT_ALPHABLEND  // Terrain layers
+		half4 baseColor = GetTerrainTex(baseMap_FromContainerSampler, IN.terrainParams0.xy);
+		baseColor.xyz *= BaseTCMatrix[3];		
+
+		// material color is offseted from base
+#if %TWO_STEP_BLENDING
+		half3 secondStepColor = tex2D(secondStepMapSampler, IN.coarseTC.xy).xyz;
+		secondStepColor = saturate(baseColor.xyz + ((secondStepColor - 0.5h) * DetailTextureStrength));
+		secondStepColor *= lerp(1.0h, secondStepColor, g_PS_SkyColor.w);
+    diffCol = lerp(diffCol, secondStepColor, saturate(IN.terrainParams0.z / (SecondPassDistance * 128)));
+#else
+		// WH: JH: For macromap baking, comment first line and uncomment second one.
+		diffCol = lerp(diffCol, baseColor.xyz, saturate(IN.terrainParams0.z / (SecondPassDistance * 100)));
+		//diffCol = diffCol;
+#endif // !%TWO_STEP_BLENDING
+
+#if %TERRAIN_COARSE_MAP
+		half3 coarseMapColor = tex2D(coarseMapSampler, IN.coarseTC.zw).xyz;
+		diffCol.xyz *= coarseMapColor * 2;
+#endif
+
+	#else  // Terrain base
+		half4 baseColor = GetTerrainTex(baseMapSampler, IN.terrainParams0.xy);
+		diffCol.xyz = sqrt(baseColor.xyz);
+		diffCol.xyz *= BaseTCMatrix[3];
+		diffCol.xyz *= diffCol.xyz;
+		if (BaseTCMatrix[0] < .9f / 64.f) // we use per-vertex normal during terrain texture editing
+			NormalWorld = GetTerrainNormal(lmMap_FromContainerSampler, IN.terrainParams0.xy);
+		specCol = 0.0;
+	#endif
+
+#endif
+}
+
+void ApplyVegetationTerrainColor(vert2fragZ IN, inout MaterialAttribsCommon attribs)
+{
+#if %TEMP_VEGETATION
+#if %_RT_BLEND_WITH_TERRAIN_COLOR
+	half4 terrainCol = GetTerrainTex(fromObjSampler0, IN.terrainParams0.xy);
+	terrainCol.xyz = sqrt(terrainCol.xyz);
+	terrainCol.xyz *= BaseTCMatrix[3];
+	terrainCol.xyz *= terrainCol.xyz;
+
+	float3 terrainNor = float3(0, 0, 1);//GetTerrainNormal(fromObjSampler1, IN.terrainParams0.xy);
+
+	attribs.NormalWorld = lerp(attribs.NormalWorld, terrainNor, IN.terrainParams0.z * 0.85f);
+	attribs.Albedo = lerp(attribs.Albedo, terrainCol.xyz, IN.terrainParams0.z);
+	attribs.Reflectance = lerp(attribs.Reflectance, 0.0, IN.terrainParams0.z);
+	attribs.Smoothness = lerp(attribs.Smoothness, 0.2, IN.terrainParams0.z);
+	attribs.Transmittance = lerp(attribs.Transmittance, 0.0, IN.terrainParams0.z);
+#endif
+#endif
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+pixout_gbuffer Common_ZPassPS(geom2fragZ IN_ext)
+#else
+pixout_gbuffer Common_ZPassPS(vert2fragZ IN)
+#endif
+{
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+  vert2fragZ IN = IN_ext.IN;
+#endif
+
+	pixout_gbuffer OUT = (pixout_gbuffer) 0;
+	
+#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+	// Random portion based on wrapping UVs
+	half2 vNumTexPartsInv = half2(NumTexParts, 1 / NumTexParts); // TODO: prepare this on CPU
+	half2 vBaseTCNoOffset = IN.baseTC.xy; // 'V' coord already divided by NumTexParts
+
+	half intTCPart = floor(IN.baseTC.x);
+	half randVal = fmod(floor(sin(intTCPart) * RandomValueScale + RandomValueOffset), NumTexParts);
+	IN.baseTC.y += randVal * vNumTexPartsInv.y;
+#endif
+
+	////////////////////////////////////////////////////////////////////////////////////////////////
+	// Setup tangent to world basis
+
+	half fFlipNormal = 1.0f;
+	#if !%TEMP_TERRAIN && !%SILHOUETTE_PARALLAX_OCCLUSION_MAPPING && !%LEAVES //[WH:JH] skipping backface normal flipping for leaves as well... it makes for better tree lighting.
+		fFlipNormal *= IN.bIsFrontFace? 1.0f : -1.0f;// Support for double sided lighting, invert face sign if front facing
+	#endif
+
+	// WH[Woody]: prepare all BB atlas attribs
+#if %BILLBOARD_ATLAS
+		half billboardAtlasIndex = GetBillboardAtlasIndex(IN.vBillboardAtlasProps.xyz, IN.vBillboardAtlasProps.w, IN.WPos.xy);
+#endif
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////
+  // Handle POM
+
+  int mdQuality;
+  half mdDisplacement;
+  half mdHeightBias;
+  half mdSelfShadowStrength;
+  GetMicroDetailParams(mdQuality, mdDisplacement, mdHeightBias, mdSelfShadowStrength);
+
+#if %PARALLAX_OCCLUSION_MAPPING
+	const float3 pomAdjustRayForNonSquareTexres = float3(ResInfoBump.zw * min(ResInfoBump.x, ResInfoBump.y), 1);
+#else
+	const float3 pomAdjustRayForNonSquareTexres = 1;
+#endif
+	
+// [WH] RZ blend layer	calculations moved up a little bit, because we need to use blendfac for TS interpolation when it's needed.
+	half blendFac = 0;
+	float blendLayer2Tiling = 0;
+#if %BLENDLAYER
+	blendLayer2Tiling = BlendLayer2Tiling;
+	if (mdQuality != MICRO_DETAIL_QUALITY_SPM)
+	#if %SNDUVS
+		blendFac = GetLayerBlendingValue(BlendMapSampler, IN.baseTC.xy * BlendMaskTiling, 0, tex2D(diffuseMap2Sampler, IN.secondTC.xy).w, BlendFactor, BlendFalloff);		
+	#else
+		blendFac = GetLayerBlendingValue(BlendMapSampler, IN.baseTC.xy * BlendMaskTiling, 0, IN.Color.a, BlendFactor, BlendFalloff);
+	#endif
+#endif
+	
+	half3x3 mTangentToWS = half3x3(half3(1,0,0),half3(0,1,0),half3(0,0,1));
+	
+	#if (!%GRASS && !%TEMP_TERRAIN) || %_RT_ALPHABLEND
+		mTangentToWS = half3x3( IN.vTangent.xyz, IN.vBinormal.xyz, IN.vNormalWS.xyz * fFlipNormal);  
+	#endif
+
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING || %PARALLAX_OCCLUSION_MAPPING || %OFFSET_BUMP_MAPPING || %TEMP_EYES
+	half3 vViewTS = normalize(mul((float3x3)mTangentToWS, IN.viewTS.xyz) * pomAdjustRayForNonSquareTexres);
+	#if %_RT_ALPHABLEND && %TEMP_TERRAIN 
+		mdDisplacement *= IN.vTangent.w;
+	#endif
+#endif
+
+#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+	float2 ddx_baseTC, ddy_baseTC;
+	// prepare ddx/ddy for every mdQuality
+  const float lod = ComputeTextureLOD(vBaseTCNoOffset, ResInfoBump.xy, ddx_baseTC, ddy_baseTC);
+#endif
+	
+  if (mdQuality == MICRO_DETAIL_QUALITY_OBM)
+  {
+#if %OFFSET_BUMP_MAPPING // still needed to compile as we refer to IN.viewTS
+  #if !%TEMP_TERRAIN || %_RT_ALPHABLEND
+    IN.baseTC.xy = OffsetMap(IN.baseTC.xy, -vViewTS, 2, mdDisplacement, mdHeightBias, blendFac, blendLayer2Tiling);
+  #endif
+#endif
+  }
+  else if(mdQuality == MICRO_DETAIL_QUALITY_POM)
+  {
+#if %PARALLAX_OCCLUSION_MAPPING // still needed to compile as we refer to IN.viewTS
+  #if !%TEMP_VEGETATION && (!%TEMP_TERRAIN || %_RT_ALPHABLEND)
+
+#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+		half vCoordBase = floor(IN.baseTC.y * vNumTexPartsInv.x) * vNumTexPartsInv.y;
+#else
+    const float lod = ComputeTextureLOD(IN.baseTC.xy, ResInfoBump.xy);
+#endif
+
+    const float3 offsetBest = ParallaxOcclusionMap(IN.baseTC.xy, lod, vViewTS, 15, mdDisplacement, mdHeightBias, blendFac, blendLayer2Tiling);
+    IN.baseTC.xy = offsetBest.xy;
+    
+		#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+		{
+			IN.baseTC.y = vCoordBase + glslMod(IN.baseTC.y, vNumTexPartsInv.y);
+		}
+		#endif
+  #endif
+#endif
+  }
+  else if(mdQuality == MICRO_DETAIL_QUALITY_SPM)
+  {
+/* WH[Woody]: temp. removed to fix wrong rendering with disabled sil. POM
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING // still needed to compile as we refer to IN.viewTS
+	#if !%TEMP_VEGETATION && !%TEMP_TERRAIN
+		const float lod = ComputeTextureLOD(IN.baseTC.xy, ResInfoBump.xy);
+
+		const float numStepsScale = 1 - pow(abs(vViewTS.z), SilPomStepSizeViewDep);
+		const float numSteps = numStepsScale * SilPomNumSteps + 1.0;
+		//const float numSteps = SilPomNumSteps;
+
+		const SilMapRes silmapRes = SilhouetteMap(IN_ext.wsTriPos, IN_ext.wsTriDispl, IN_ext.wsClipPlane, IN_ext.wsViewDir, IN_ext.texGenU, IN_ext.texGenV, lod, numSteps, mdDisplacement);
+		const CbcWsRes cbcRes = ComputeBarycentricCorrespondence(silmapRes.baryHitPos, IN_ext.wsTriPos, IN_ext.wsTriDispl);
+
+		const float3 norm = cbcRes.wsNorm * -IN.vTangent.w;
+		const float3 binorm = cross(IN.vTangent.xyz, norm);
+		const float3 tang = cross(norm, binorm);
+
+		IN.vTangent.xyz = tang;
+		IN.vBinormal.xyz = binorm;
+		IN.baseTC.xy = silmapRes.uvHitPos * SilPomDetailParams.zw;
+
+		#if %BLENDLAYER
+			#if %SNDUVS
+				blendFac = GetLayerBlendingValue(BlendMapSampler, IN.baseTC.xy * BlendMaskTiling, 0, tex2D(diffuseMap2Sampler, IN.secondTC.xy).w, BlendFactor, BlendFalloff);
+			#else
+				blendFac = GetLayerBlendingValue(BlendMapSampler, IN.baseTC.xy * BlendMaskTiling, 0, IN.Color.a, BlendFactor, BlendFalloff);
+			#endif
+		#endif
+		
+		#if !%_RT_DISSOLVE
+			const float fDepthLinear = dot(cbcRes.wsPos, -CamFrontVector_POM) * PS_NearFarClipDist.w;
+			const float fDevDepth = (fDepthLinear * g_PS_ProjRatio.x + g_PS_ProjRatio.y) / fDepthLinear;
+		
+			OUT.fDepth = fDevDepth;
+		#endif
+	#endif
+#endif*/
+  }
+
+	half4 vWHAttribs = 0;
+	#if %DIRT_SYSTEM //clipping of tears in cloth
+		half4 scratch = tex2D(scratchSampler, IN.baseTC.xy);
+		half3 scratchSpecSample = GetTexture2D(scratchSpecSampler, IN.baseTC.xy).rgb;
+		half alphaScratch = scratchSpecSample.g;
+		half scratchVisible;
+
+		EvaluateScratchVisibility(scratchVisible, scratch, ScratchSeed, ScratchIntensity);
+	#endif
+
+	////////////////////////////////////////////////////////////////////////////////////////////////
+	// Alpha testing
+
+	#if %_RT_ALPHATEST
+		half fDiffuseAlpha = GetTexture2D(diffuseMapSampler, IN.baseTC.xy).a;
+
+		#if %BILLBOARD_ATLAS
+			fDiffuseAlpha = billboardAtlasDiffuse.Sample(TrilinearWrapSamplerState, float3(IN.baseTC.xy, billboardAtlasIndex)).a;
+		#endif
+
+		#if (%_RT_MSAA_QUALITY || %_RT_MSAA_QUALITY1) && %_RT_ALPHATEST
+			GetAlphaCoverageMask( diffuseMapSampler, IN.baseTC.xy, IN.baseTC.w, fDiffuseAlpha, OUT.uCoverageMask);
+		#endif
+	 #if %BLENDLAYER
+			half fSecondDiffuseAlpha = GetTexture2D(BlendLayerSampler, IN.baseTC.xy * BlendLayer2Tiling).w;
+			clip(lerp(fDiffuseAlpha,fSecondDiffuseAlpha, blendFac) - IN.baseTC.w);
+	 #else
+		clip(fDiffuseAlpha - IN.baseTC.w);
+	 #endif
+	
+
+		#if %DIRT_SYSTEM //clipping of tears in cloth
+			clip(0.95h - scratchVisible*alphaScratch); //TEST
+		#endif
+	#elif %CLIP_BY_VERTEX_COLOR
+		clip(-IN.baseTC.w);
+	#endif
+
+	#if %_RT_DISSOLVE && !%TEMP_TERRAIN
+		const int2 vPixQuadIdx= (int2)IN.WPos.xy % 2; // 4 transparency levels for a 2x2 quad. We're using dot/abs instead, since rsx doens't support array indexing. 
+		clip( IN.vNormalWS.w * (abs(dot(half4(0.0h, 0.76h, 0.5h,-1.0h), vPixQuadIdx.xxyy))-IN.baseTC.z)); // todo: try using coverage mask when in MSAA mode.
+  #endif
+	
+	////////////////////////////////////////////////////////////////////////////////////////////////
+  // Output normals
+
+  MaterialAttribsCommon attribs;
+	
+  half3 vNormalTS = half3(0,0,1);
+	#if (!%TEMP_TERRAIN) || %_RT_ALPHABLEND // WH:JH We want grass with normals
+		#if %NORMAL_MAP
+			#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+				vNormalTS = GetNormalMapGrad(normalMapSampler, IN.baseTC.xy, ddx_baseTC, ddy_baseTC);
+			#else
+				vNormalTS = GetNormalMap(normalMapSampler, IN.baseTC.xy);
+			#endif
+		#endif
+	#else
+		attribs.NormalWorld = normalize(IN.vNormalWS.xyz);		// terrain base layer
+		#if %GRASS
+			attribs.NormalWorld = attribs.NormalWorld * fFlipNormal;
+		#endif
+	#endif
+
+#if %BILLBOARD_ATLAS
+	vNormalTS.xy = billboardAtlasNormal.Sample(TrilinearWrapSamplerState, float3(IN.baseTC.xy, billboardAtlasIndex)).yx;
+	vNormalTS.z = sqrt(saturate(1.h + dot(vNormalTS.xy, -vNormalTS.xy)));
+#endif
+
+	#if %BLENDLAYER
+		// with second UV, default behavior, where blend layer is aplied before detail bump mapping
+		half3 vNormal2 = GetNormalMap( BumpMap2Sampler, IN.baseTC.xy * blendLayer2Tiling );
+		
+		#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+			const float3 norm = vNormalTS;
+			const float3 binorm = cross(float3(1, 0, 0), norm);
+			const float3 tang = cross(norm, binorm);
+			const float3x3 matLocal = float3x3(tang, -binorm, norm);
+			vNormal2 = mul(vNormal2, matLocal);
+		#endif
+		vNormalTS = lerp( vNormalTS, vNormal2, blendFac );
+	#endif
+
+	#if %WEAPON
+		const half4 weaponQualityZones[3] = {half4(WeaponQualityZone0, WeaponQualityZone1, WeaponQualityZone2, WeaponQualityZone3), half4(WeaponQualityZone4, WeaponQualityZone5, WeaponQualityZone6, WeaponQualityZone7), half4(1, 1, 1, 1)};
+
+		// fetch mask Id
+		half4 weaponMask = GetTexture2D(WeaponMaskSampler, IN.baseTC.xy);
+		int weaponMaskId = int(weaponMask.a * 25.5);
+
+		// fetch zone quality and amount of scratches
+		int weaponQualityRow = min(weaponMaskId / 4, 2);
+		int weaponQualityColumn = weaponMaskId % 4;
+			
+		vWHAttribs.xy = lerp(half2(WeaponQualityZone0, 0), half2(weaponQualityZones[weaponQualityRow][weaponQualityColumn], 0), sqrt(weaponMask.z));
+		vWHAttribs.zw = weaponMask.yx;
+
+		// blood forces pixel normal to be flat
+		half bloodVis = GetLayerBlendingValue(vWHAttribs.z, 1.0, WeaponBloodBlendFactor, WeaponBloodBlendFalloff);
+
+		// remember values for later computation
+		half bloodSpec = saturate(bloodVis / vWHAttribs.z);
+	#endif // %WEAPON
+
+	half4 vDetail = 0;
+	#if %DETAIL_MAPPING || %DETAIL_ATLAS
+		half3 vDetailScales = half3(DetailBumpScale, DetailDiffuseScale,DetailGlossScale);
+
+		#if %SNDUVS && !%USE_FIRST_UV_DETMAP
+  		const float2 tcDetail = IN.secondTC.xy * DetailParams.xy;
+		#else
+			// WH [RZ] adding ifdef in case this is terrain materil.. When two step blending and detail map is used, DT mas uses different UVs
+			#if %TWO_STEP_BLENDING
+				const float2 tcDetail = IN.coarseTC.xy * DetailParams.xy;
+			#else
+				const float2 tcDetail = IN.baseTC.xy * DetailParams.xy;
+			#endif
+		#endif
+
+		#if %DETAIL_ATLAS
+			float index = GetTexture2D(detailMapSamplerPoint, IN.baseTC.xy).r * 32; // 32 layers in the DetailAtlas
+			vDetail = detailAtlas.Sample(TrilinearWrapSamplerState, float3(tcDetail, index)).garb * 2 - 1;
+			vDetail *= vDetailScales.xxyz;
+		#else
+			vDetail = GetDetailMap(detailMapSampler, tcDetail) * vDetailScales.xxyz;
+		#endif
+
+		#if %ALPHAMASK_DETAILMAP
+			vDetail *= GetTexture2D(diffuseMapSampler, IN.baseTC.xy).a;
+		#endif
+		
+		#if %WEAPON
+			// attenuate detail bump with zone quality
+			vDetail = lerp(vDetail, half4(0, 0, 0, 0), vWHAttribs.x);
+
+			// blood forces pixel normal to be flat
+			vDetail.xy = lerp(vDetail.xy, half2(0, 0), bloodVis);
+		#endif // %WEAPON
+
+		#if %DIR_OVERLAY
+			half fDirOverlayCoef = EvaluateDirOverlay(mul(vNormalTS, mTangentToWS));
+
+			// add detail bump
+			vNormalTS.xy += vDetail.xy;
+
+			//mix normal according to overlay
+			half3 overlayNormalTS = GetNormalMap(BumpMap2Sampler, IN.baseTC.xy * half2(DirOverlayTilingU, DirOverlayTilingV));
+			overlayNormalTS.xy += (vDetail.xy / vDetailScales.xx) * DirOverlayBumpScale;
+				
+			vNormalTS = lerp(vNormalTS,overlayNormalTS,fDirOverlayCoef); //correct normal
+		#else
+			// WH[RZ] if this is terrain material and TSB and DT map is used, detail normal map is used as normal map for second step
+			#if %TWO_STEP_BLENDING
+				half detailLerpRatio = saturate(IN.terrainParams0.z / (SecondPassDistance * 128));
+				vNormalTS.xy = lerp(vNormalTS.xy, vDetail.xy, detailLerpRatio);	
+			#else
+				vNormalTS.xy += vDetail.xy;
+			#endif
+		#endif
+
+	#endif
+
+	#if %DIRT_SYSTEM
+			// handle scratch normal
+			half3 vScratch = GetNormalMap(scratchBumpSampler, IN.baseTC.xy);
+			half scratchNormalBlendType = scratchSpecSample.b;
+
+			// lerp with the base normal
+			half2 scratchNormalLerp = lerp(vNormalTS.xy, vScratch.xy, scratchVisible);
+			half2 scratchNormalAdd = vNormalTS.xy + vScratch.xy * scratchVisible;
+			vNormalTS.xy = lerp(scratchNormalLerp, scratchNormalAdd, scratchNormalBlendType);
+	#endif
+
+	#if (!%TEMP_TERRAIN) || %_RT_ALPHABLEND //#if (!%GRASS && !%TEMP_TERRAIN) || %_RT_ALPHABLEND
+		attribs.NormalWorld = normalize(mTangentToWS[2]);
+		#if %NORMAL_MAP || %BLENDLAYER || %DETAIL_MAPPING || %DETAIL_ATLAS || %BILLBOARD_ATLAS
+			attribs.NormalWorld = normalize(mul(vNormalTS, mTangentToWS));
+		#endif
+	#endif
+	
+	#if(%LEAVES) || %GRASS 
+		half NdotI = dot(attribs.NormalWorld.xyz,g_PS_SunLightDir.xyz);
+		vWHAttribs.x = lerp(1, 0 , step(0,NdotI));	
+	#endif
+
+	////////////////////////////////////////////////////////////////////////////////////////////////
+	// Output smoothness
+
+	half fSmoothness = MatSpecColor.w;
+	fSmoothness *= GetTexture2D(smoothnessMapSampler, IN.baseTC.xy).r;
+
+  #if %BLENDLAYER
+		half layer2Smoothness = GetTexture2D(smoothnessMap2Sampler, IN.baseTC.xy * blendLayer2Tiling).r;
+		fSmoothness = lerp(fSmoothness, layer2Smoothness, blendFac);
+	#endif
+
+	#if %DETAIL_MAPPING || %DETAIL_ATLAS
+			// WH [RZ] if TWB and DT, gloss map from detail map is used only on second steps
+			#if %TWO_STEP_BLENDING				
+				fSmoothness = lerp(fSmoothness, ((vDetail.w+1)/2)*MatSpecColor.w, detailLerpRatio);	
+			#else
+				fSmoothness = fSmoothness + fSmoothness * vDetail.w;
+		#endif
+	#endif
+
+	#if %WEAPON
+		// blood gloss
+		fSmoothness = lerp(fSmoothness, WeaponBloodGloss / 255, bloodSpec);
+
+		// remember values for later computation
+		vWHAttribs.xy = half2(bloodVis, bloodSpec);
+	#endif //%WEAPON
+
+	#if %DIRT_SYSTEM
+		half4 dirtBloodSample = tex2D(DirtBloodMapSampler, IN.baseTC.xy);
+		half dirtSample = dirtBloodSample.g;
+		half bloodSample = dirtBloodSample.a;
+
+		//compute intensities
+		half dirtIntensity, bloodIntensity;
+		ComputeDirtBloodIntensity(dirtIntensity, bloodIntensity, dirtBloodSample, DirtBloodMaskSampler, IN.baseTC.xy);
+
+		//and specularity (TODO: experimental)
+		half scratchGloss = GetTexture2D(scratchSmoothnessSampler, IN.baseTC.xy).r;
+
+		fSmoothness = lerp(fSmoothness, scratchGloss, scratchVisible);
+		fSmoothness = lerp(fSmoothness, DirtGloss, dirtIntensity * dirtSample);
+		fSmoothness = lerp(fSmoothness, BloodGloss, bloodIntensity * bloodSample);
+
+		fSmoothness = saturate(fSmoothness);
+	#endif //%DIRT_SYSTEM
+	
+	#if %TEMP_TERRAIN && !%_RT_ALPHABLEND
+		fSmoothness = 0.2;
+	#endif
+	
+	attribs.Smoothness = fSmoothness;
+	
+	////////////////////////////////////////////////////////////////////////////////////////////////
+  // Output albedo and reflectance
+	
+#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+	half4 diffuseMap = tex2Dgrad(diffuseMapSampler, IN.baseTC.xy, ddx_baseTC, ddy_baseTC);
+#else
+	half4 diffuseMap = GetTexture2D(diffuseMapSampler, IN.baseTC.xy);
+#endif
+	half3 cAlbedo = diffuseMap.rgb;
+	half3 cReflectance = MatSpecColor.rgb;
+	
+	#if %DECAL && %_RT_DECAL_TEXGEN_2D
+		#if %_TT_TEXCOORD_PROJ
+			cAlbedo = tex2Dproj(diffuseMapSampler_Decal, IN.baseTC.xyzw);
+		#else
+			cAlbedo = GetTexture2D(diffuseMapSampler_Decal, IN.baseTC.xy);
+		#endif 
+	#endif
+
+#if %WEAPON
+	// WH[Woody]: read these textures here as they are shared by specular and albedo
+	half4 rustTexVal = GetTexture2D(WeaponBloodRustSpecAndInt, IN.baseTC.xy * WeaponRustTexScale);
+	half rustVis = GetLayerBlendingValue(vWHAttribs.w, 1.0, WeaponRustBlendFactor, WeaponRustBlendFalloff);
+	rustVis = lerp(0.0, rustVis, WeaponRustBlend);	
+#endif //%WEAPON
+
+#if %SPECULAR_MAP
+	#if %COLORIZING_WITH_MASK //WH: bzapotocky
+		half3 specMap = GetTexture2D(specularMapSampler, IN.baseTC.xy).rgb;
+		half3 cSpecMask = specMap.rrr; //G channel used for region mask!
+		half fRegionMask = specMap.g; //store region mask (G channel)
+	#else
+		#if %RANDOM_TEX_PARTS_BASED_ON_WRAPPING
+			half3 cSpecMask = tex2Dgrad(specularMapSampler, IN.baseTC.xy, ddx_baseTC, ddy_baseTC).rgb;
+		#else
+			half3 cSpecMask = GetTexture2D(specularMapSampler, IN.baseTC.xy).rgb;
+		#endif
+	#endif
+
+	#if %WEAPON
+		// rust spec
+		cSpecMask *= lerp(1, rustTexVal.g, rustVis);
+
+		// blood spec
+		cSpecMask = lerp(cSpecMask, WeaponBloodSpecular, vWHAttribs.y);
+	#endif //%WEAPON
+
+	#if %DIRT_SYSTEM
+		//apply scratch specularity if scratch is visible!
+
+		// only using r channel (compression issue with purple speculars)
+		half3 scratchSpec = scratchSpecSample.rrr;
+
+		cSpecMask = lerp(cSpecMask, scratchSpec, scratchVisible);
+		cSpecMask = lerp(cSpecMask, DirtSpec, dirtIntensity * dirtSample);
+		cSpecMask = lerp(cSpecMask, BloodSpec, bloodIntensity * bloodSample);
+
+		cSpecMask = saturate(cSpecMask);
+	#endif
+
+	cReflectance *= cSpecMask;
+	
+	#if %COLORIZING_WITH_MASK
+		half4 vRegionHues = half4(ColorizingHue,MaskHue1,MaskHue2,MaskHue3);
+		half4 vRegionBrightness = half4(ColorizingBrightness,MaskBrightness1,MaskBrightness2,MaskBrightness3);
+		half4 vRegionSaturation = half4(ColorizingSaturation,MaskSaturation1,MaskSaturation2,MaskSaturation3);
+		
+		int regionIndex = floor(fRegionMask*3.9999);
+		cAlbedo.xyz = TransformHSV(cAlbedo.xyz,vRegionHues[regionIndex],vRegionSaturation[regionIndex],vRegionBrightness[regionIndex]);
+	#endif
+#endif
+
+#if %COLORIZING
+	cAlbedo.xyz = TransformHSV(cAlbedo.xyz,ColorizingHue,ColorizingSaturation,ColorizingBrightness);
+#endif
+
+	ApplyDirtAndBlendLayer(IN, blendFac, cAlbedo, cReflectance);
+	ApplyTerrainColor(IN, cAlbedo, cReflectance, attribs.NormalWorld);
+
+#if %SNDUVS	&& !%WEAPON
+	half4 detColor = tex2D(diffuseMap2Sampler, IN.secondTC.xy);
+	cAlbedo *= 4.0 * detColor.xyz;
+#endif
+
+#if !%TEMP_VEGETATION && %OVERLAY
+	half4 overlayMap = GetTexture2D(ColorMapSampler, IN.baseTC.xy * OverlayTiling);
+	cAlbedo *= 4.0 * overlayMap.rgb;
+#endif
+
+#if %TEMP_VEGETATION && %OVERLAY
+	half4 overlayMap = GetTexture2D(ColorMapSampler, IN.baseTC.xy * half2(OverlayTilingU, OverlayTilingV));
+	cAlbedo *= 4.0 * overlayMap.rgb;
+#endif
+
+#if %DIR_OVERLAY
+	half4 diffuseMap3 = GetTexture2D(BlendLayerSampler, IN.baseTC.xy * half2(DirOverlayTilingU, DirOverlayTilingV));
+	half fDirOverlayCoef2 = EvaluateDirOverlay(attribs.NormalWorld);
+	cAlbedo = lerp(cAlbedo.rgb, diffuseMap3.rgb, fDirOverlayCoef2);
+
+	#if !%TEMP_VEGETATION && %OVERLAY
+		//additional details on parts with strong overlay (masked by alpha from overlay map)
+		half fDirOverlayDetailCoef = EvaluateDirOverlay(attribs.NormalWorld);
+		cAlbedo += half3(OverlayDetailR, OverlayDetailG, OverlayDetailB) * overlayMap.a * fDirOverlayDetailCoef;
+	#endif
+#endif
+
+#if %WEAPON
+	// rust
+	cAlbedo = lerp(cAlbedo, rustTexVal.r, rustVis);
+
+	// blood
+	half4 bloodTexVal = GetTexture2D(WeaponBloodRustSpecAndInt, IN.baseTC.xy * WeaponBloodTexScale);
+	cAlbedo = lerp(cAlbedo, bloodTexVal.b * WeaponBloodColor.rgb, vWHAttribs.x);
+#endif //%WEAPON
+
+#if %DIRT_SYSTEM
+	//apply scratch as lowermost (in case of cloth it simulates tears in cloth, etc.) -> it's another decal layer
+	cAlbedo.xyz = lerp(cAlbedo.xyz, scratch.rgb, scratchVisible * alphaScratch);
+
+	//apply dirt - normal blending mode
+	cAlbedo.xyz = lerp(cAlbedo.xyz, DirtColor, saturate(dirtSample * dirtIntensity));
+
+	//apply blood (on top) - normal blending mode
+	cAlbedo.xyz = lerp(cAlbedo.xyz, BloodColor, saturate(bloodSample * bloodIntensity));
+
+#endif
+
+#if %BILLBOARD_ATLAS
+	cAlbedo = billboardAtlasDiffuse.Sample(TrilinearWrapSamplerState, float3(IN.baseTC.xy, billboardAtlasIndex));
+#endif
+
+	// WH[Woody]: we no longer want to manually colorize vegetation by AO in vertex color (collides with SVOTI). Especially with compressed merged meshes	
+#if %VERTCOLORS && !%SNDUVS && !%BILLBOARD_ATLAS && !%TEMP_VEGETATION
+	cAlbedo *= IN.Color.rgb;
+#endif
+
+#if %TEMP_TERRAIN 
+	cReflectance = lerp(cReflectance, 0, saturate(IN.terrainParams0.z / (SecondPassDistance * 100)));
+#endif
+
+#if !%TEMP_TERRAIN || %_RT_ALPHABLEND
+	cAlbedo *= MatDifColor.rgb; 
+#endif
+
+#if %DETAIL_MAPPING || %DETAIL_ATLAS
+	cAlbedo = cAlbedo + cAlbedo * vDetail.z;
+#endif
+
+#if %DECAL	
+	cReflectance.xyz = GetLuminance(cReflectance.xyz);
+#endif
+
+	attribs.Albedo = cAlbedo;
+	attribs.Reflectance = cReflectance;
+	
+	////////////////////////////////////////////////////////////////////////////////////////////////
+	// Output SSS
+	
+	attribs.LightingModel = LIGHTINGMODEL_STANDARD;
+	attribs.Transmittance = 0;
+	attribs.ScatteringIndex = 0;
+#if %SUBSURFACE_SCATTERING && !%DECAL
+	attribs.LightingModel = SSSIndex != 0 ? LIGHTINGMODEL_TRANSMITTANCE : attribs.LightingModel;
+	attribs.ScatteringIndex = SSSIndex;
+#endif
+
+	////////////////////////////////////////////////////////////////////////////////////////////////
+	// Three Point Lighting
+
+#if %THREE_POINT_LIGHTING
+	attribs.ThreePointLighting = true;
+#else
+	attribs.ThreePointLighting = false;
+#endif
+
+	////////////////////////////////////////////////////////////////////////////////////////////////
+	// Output translucency and SSS
+	
+#if (%GRASS || %LEAVES) && !%_RT_ALPHABLEND
+	half fTranslucency = BackDiffuseMultiplier;
+	#if %LEAVES && %OPACITY_MAP
+		// WH[Woody]: art team many times doesn't set opacity map at all, so now it will be enabled if needed
+		fTranslucency *= tex2D(opacityMapSampler, IN.baseTC.xy);
+	#endif
+	
+	attribs.LightingModel = LIGHTINGMODEL_TRANSMITTANCE;
+	attribs.Transmittance = saturate(fTranslucency) * TransmittanceColor.rgb;
+#endif
+
+	////////////////////////////////////////////////////////////////////////////////////////////////
+	// Output self-shadowing
+	
+	half fSelfShadowing = 0;
+
+#if %BILLBOARD_ATLAS && !DURANGO && !ORBIS
+	if (GetShaderQuality() > QUALITY_MEDIUM)
+  {
+		// WH[Woody]: self shadowing for BB atlas trees on PC to improve 3D effect
+		mdDisplacement = PomDisplacement;
+		mdSelfShadowStrength = SelfShadowStrength;
+
+		const float3 light = normalize(mul((float3x3)mTangentToWS, g_PS_SunLightDir.xyz) * pomAdjustRayForNonSquareTexres);
+		const float2 lightDelta = float2(light.x, light.y) * mdDisplacement;
+
+		const float2 uv = IN.baseTC.xy;
+		const float h0 = billboardAtlasHeight.Sample(TrilinearWrapSamplerState, float3(uv, billboardAtlasIndex)).r;
+		float h = h0;
+
+		{
+			h = max(h, billboardAtlasHeight.Sample(TrilinearWrapSamplerState, float3(uv + 1.000 * lightDelta, billboardAtlasIndex)).r);
+			h = max(h, billboardAtlasHeight.Sample(TrilinearWrapSamplerState, float3(uv + 0.666 * lightDelta, billboardAtlasIndex)).r);
+			h = max(h, billboardAtlasHeight.Sample(TrilinearWrapSamplerState, float3(uv + 0.333 * lightDelta, billboardAtlasIndex)).r);
+		}
+
+		fSelfShadowing = saturate((h - h0) * mdSelfShadowStrength);
+		
+		if (mdSelfShadowStrength > 0)
+			attribs.LightingModel = LIGHTINGMODEL_POM_SS;
+	}
+#endif
+
+#if !%DECAL	
+	if (mdQuality == MICRO_DETAIL_QUALITY_SPM || mdQuality == MICRO_DETAIL_QUALITY_POM || mdQuality == MICRO_DETAIL_QUALITY_OBM)
+	{
+	#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+		const float2 DetailTiling = SilPomDetailParams.xy;
+		//const float2 DetailTiling = float2(1, 1);
+	#else
+		const float2 DetailTiling = float2(1, 1);
+	#endif
+
+		const float3 light = normalize(mul((float3x3)mTangentToWS, g_PS_SunLightDir.xyz) * pomAdjustRayForNonSquareTexres);
+		const float2 lightDelta = float2(light.x, light.y) * mdDisplacement * DetailTiling;
+
+		const float2 uv = IN.baseTC.xy * DetailTiling;
+		const float h0 = GetBlendedHeight(uv, blendFac, blendLayer2Tiling);
+		float h = h0;
+
+		if (mdQuality == MICRO_DETAIL_QUALITY_SPM || mdQuality == MICRO_DETAIL_QUALITY_POM)
+		{
+			h = max(0, GetBlendedHeight(uv + 1.000 * lightDelta, blendFac, blendLayer2Tiling));
+			h = max(h, GetBlendedHeight(uv + 0.875 * lightDelta, blendFac, blendLayer2Tiling));
+			h = max(h, GetBlendedHeight(uv + 0.750 * lightDelta, blendFac, blendLayer2Tiling));
+			h = max(h, GetBlendedHeight(uv + 0.625 * lightDelta, blendFac, blendLayer2Tiling));
+			h = max(h, GetBlendedHeight(uv + 0.500 * lightDelta, blendFac, blendLayer2Tiling));
+			h = max(h, GetBlendedHeight(uv + 0.375 * lightDelta, blendFac, blendLayer2Tiling));
+			h = max(h, GetBlendedHeight(uv + 0.250 * lightDelta, blendFac, blendLayer2Tiling));
+			h = max(h, GetBlendedHeight(uv + 0.125 * lightDelta, blendFac, blendLayer2Tiling));
+		}
+		else
+		{
+			h = max(h, GetBlendedHeight(uv + 1.000 * lightDelta, blendFac, blendLayer2Tiling));
+			h = max(h, GetBlendedHeight(uv + 0.666 * lightDelta, blendFac, blendLayer2Tiling));
+			h = max(h, GetBlendedHeight(uv + 0.333 * lightDelta, blendFac, blendLayer2Tiling));
+		}
+
+		fSelfShadowing = saturate((h - h0) * mdSelfShadowStrength);
+		
+		if (mdSelfShadowStrength > 0)
+			attribs.LightingModel = LIGHTINGMODEL_POM_SS;
+	}
+#endif
+
+	attribs.SelfShadowingSun = fSelfShadowing;
+	
+#if %TEMP_TERRAIN
+	// Use POM_SS model for terrain base to allow blending layers with POM self-shadowing
+	attribs.LightingModel = LIGHTINGMODEL_POM_SS;
+#endif
+
+	ApplyVegetationTerrainColor(IN, attribs);
+
+	////////////////////////////////////////////////////////////////////////////////////////////////
+	// Output to GBuffer
+
+	EncodeGBuffer( attribs, OUT.GBufferA, OUT.GBufferB, OUT.GBufferC );
+	
+	////////////////////////////////////////////////////////////////////////////////////////////////
+	// Velocity
+	
+#if %_RT_MOTION_BLUR && !%_RT_ALPHABLEND
+	OUT.VelocityRT = OutputVelocityRT(IN.WPos.xy * (PS_ScreenSize.zw * 2), IN.HPosPrev.xy / IN.HPosPrev.z);
+#endif
+
+  ////////////////////////////////////////////////////////////////////////////////////////////////
+  // Alpha
+
+  #if %_RT_ALPHABLEND      
+    half fAlpha;
+		
+		#if %TEMP_TERRAIN
+			fAlpha = saturate( IN.vTangent.w );
+
+			// Compute non-linear alpha blend factor in case height map present (limited to POM/OM cases)
+			// WH[Woody]: always apply height map based blending to prevent visual glitches
+			//if( mdQuality )
+				fAlpha = GetLayerBlendingValue(heightMapSampler, IN.baseTC.xy, 0, fAlpha, BlendFactor, BlendFalloff, true);	      
+    #else
+      fAlpha = MatDifColor.w * diffuseMap.a; // WH[Woody]: diffuse map has been already sampled
+			#if %VERTCOLORS
+				fAlpha *= IN.Color.a;
+			#endif
+			#if %DECAL
+				#if !%_TT_TEXCOORD_PROJ
+					//fAlpha *= GetTexture2D(DecalOpacityMapSampler, IN.baseTC.zw).r; WH[Woody]: we never use it
+				#else
+					//fAlpha *= GetTexture2D(DecalOpacityMapSampler, IN.baseTC.xy).r; WH[Woody]: we never use it
+				#endif
+					fAlpha = saturate(pow(fAlpha * DecalAlphaMult, DecalFalloff));
+			#endif
+    #endif
+		
+		fAlpha = saturate( fAlpha );
+		half fAlphaDiffuse = fAlpha;
+		
+		#if %DECAL
+			fAlphaDiffuse *= DecalDiffuseOpacity;
+		#endif
+		
+		SetGBufferBlending( OUT.GBufferA, OUT.GBufferB, OUT.GBufferC, fAlpha, fAlphaDiffuse, fAlpha );
+  #endif
+
+	return OUT;
+}
+
+#include "CommonZPassTess.cfi"
+
+//////////////////////////////// technique ////////////////
+
+technique ZPass
+{
+	pass p0
+	{
+		VertexShader = Common_ZPassVS() ZVS;
+#if ENABLE_TESSELLATION
+		HullShader   = Common_ZPassHS() GeneralHS;
+		DomainShader = Common_ZPassDS() GeneralDS;
+#endif
+#if %SILHOUETTE_PARALLAX_OCCLUSION_MAPPING
+		GeometryShader = Common_ZPassGS() ZGS;
+#endif
+		PixelShader = Common_ZPassPS() ZPS;
+
+		ZEnable = true;
+		ZWriteEnable = true;
+		CullMode = Back;
+     
+#if %GRASS || %LEAVES || %HAIR_PASS
+		CullMode = None;
+#endif
+	}
+}

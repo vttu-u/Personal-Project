@@ -1,0 +1,115 @@
+// CRYENGINE Source Code File
+// Copyright 2001-2015 Crytek GmbH. All rights reserved.
+
+//=== Shared samplers =========================================================
+
+#define DIFFUSEMAP sampler2D diffuseMapSampler : register (s0) { Texture = $Diffuse; sRGBLookup = true; };
+#define DIFFUSEMAP2 sampler2D diffuseMap2Sampler { Texture = $DiffuseSecondary; sRGBLookup = true; };
+#define NORMALMAP sampler2D normalMapSampler : register (s1) { string UIName = "Normalmap"; Texture = $Normal; };
+#define HEIGHTMAP sampler2D heightMapSampler { Texture = $Height; };
+#define SPECULARMAP sampler2D specularMapSampler : register (s2) { Texture = $Specular; sRGBLookup = true; };
+#define SMOOTHNESSMAP sampler2D smoothnessMapSampler { Texture = $Smoothness; };
+
+#define	dustLutSampler		normalMapSampler
+#define dustMapSampler		specularMapSampler
+#define	flowMapSampler		detailMapSampler
+#define	waxflowMapSampler	heightMapSampler
+
+#define TRANSLUCENCYMAP sampler2D translucencySampler = sampler_state { Texture = $Translucency; };
+#define OPACITYMAP sampler2D opacityMapSampler = sampler_state { Texture = $Opacity; };
+#define DETAILMAP sampler2D detailMapSampler = sampler_state { Texture = $Detail; sRGBLookup = true; };
+#define ENVIRONMENTMAP sampler2D envMapSampler = sampler_state { Texture = $Env; sRGBLookup = true; };
+#define ENVIRONMENTCUBEMAP samplerCUBE envMapSamplerCUBE = sampler_state { Texture = $EnvironmentCubeMap; AddressU = Clamp; AddressV = Clamp; };
+#define SUBSURFACEMAP sampler2D subsurfaceMapSampler = sampler_state { Texture = $Subsurface; sRGBLookup = true; };
+#define DECALMAP sampler2D decalMapSampler = sampler_state { Texture = $DecalOverlay; };
+
+#define SCENEDEPTHMAP  \
+sampler2D sceneDepthSampler = sampler_state \
+{ \
+	Texture = $ZTarget; \
+	MinFilter = POINT; \
+	MagFilter = POINT; \
+	MipFilter = POINT; \
+	AddressU = Clamp; \
+	AddressV = Clamp; \
+};
+
+#define SCENE_NORMALS_MAP  \
+sampler2D sceneNormalsSampler : register (s12) \
+{ \
+  Texture = $SceneNormalsMap; \
+  MinFilter = POINT; \
+  MagFilter = POINT; \
+  MipFilter = POINT; \
+  AddressU = Clamp; \
+  AddressV = Clamp; \
+  Global = true;    \
+}; \
+
+#define SCENE_NORMALS_BENT  \
+sampler2D sceneNormalsBentSampler : register (s11) \
+{ \
+  Texture = $SceneNormalsBent; \
+  MinFilter = POINT; \
+  MagFilter = POINT; \
+  MipFilter = POINT; \
+  AddressU = Clamp; \
+  AddressV = Clamp; \
+  Global = true;    \
+}; \
+
+#define SCENE_DIFFUSEACC_MAP  \
+sampler2D sceneDiffuseAccSampler : register (s13) \
+{ \
+  Texture = $SceneDiffuseAcc; \
+  MinFilter = POINT; \
+  MagFilter = POINT; \
+  MipFilter = POINT; \
+  AddressU = Clamp; \
+  AddressV = Clamp; \
+  Global = true;    \
+}; \
+
+#define SCENE_SPECULARACC_MAP  \
+sampler2D sceneSpecularAccSampler : register (s10) \
+{ \
+  Texture = $SceneSpecularAcc; \
+  MinFilter = POINT; \
+  MagFilter = POINT; \
+  MipFilter = POINT; \
+  AddressU = Clamp; \
+  AddressV = Clamp; \
+  Global = true;    \
+}; \
+
+#define CLOUD_SHADOW_MAP \
+sampler2D cloudShadowMap = sampler_state \
+{ \
+ Texture = $CloudsLM; \
+ MinFilter = LINEAR; \
+ MagFilter = LINEAR; \
+ MipFilter = POINT; \
+ AddressU = Wrap; \
+ AddressV = Wrap; \
+};
+
+#define DEFAULT_CUBE_MAP \
+samplerCUBE defaultProbeSamplerCUBE = sampler_state \
+{ \
+  Texture = EngineAssets/Shading/defaultProbe_cm.tif; \
+  MinFilter = LINEAR; \
+  MagFilter = LINEAR; \
+  MipFilter = LINEAR; \
+  AddressU = Clamp; \
+  AddressV = Clamp; \
+  AddressW = Clamp;	\
+};
+
+SamplerState TrilinearClampSamplerState : SS_TrilinearClamp;
+SamplerState TrilinearWrapSamplerState : SS_TrilinearWrap;
+
+Texture2DArray<float4> detailAtlas : TS_DetailAtlas;
+Texture2DArray<float4> billboardAtlasDiffuse : TS_BillboardAtlasDiffuse;
+Texture2DArray<float4> billboardAtlasNormal : TS_BillboardAtlasNormal;
+Texture2DArray<float4> billboardAtlasHeight : TS_BillboardAtlasHeight;
+

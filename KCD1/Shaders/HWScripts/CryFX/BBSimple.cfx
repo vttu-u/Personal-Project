@@ -1,0 +1,119 @@
+// Uniform data
+#include "Common.cfi"
+#include "ShadeLib.cfi"
+#include "ModificatorVT.cfi"
+#include "ModificatorTC.cfi"
+
+// Shader global descriptions
+float Script : STANDARDSGLOBAL
+<
+  string Script =
+           "Public;"
+           "ShaderDrawType = General;"
+           "ShaderType = FX;"
+>;
+
+/// Un-Tweakables //////////////////////
+float4   CameraUp : PB_CameraUp;
+float4   CameraRight : PB_CameraRight;
+float4   CameraFront : PB_CameraFront;
+
+// Tweakables /////////////////
+
+/////////////////////////////
+
+struct v2f
+{
+  float4 HPosition  : POSITION;  //in projection space
+  float4 baseTC    : TEXCOORDN; 
+};
+
+///////////////// vertex shader //////////////////
+
+v2f BillboardZ_VS(app2vertGeneral IN)
+{
+  v2f OUT = (v2f)0; 
+
+  streamPos vertPassPos = (streamPos)0;
+  streamPos_FromGeneral(IN, vertPassPos);
+
+  OUT.baseTC = vertPassPos.baseTC;
+
+	float4x4 InstMatrix = GetInstanceMatrix(true);
+	float3 posInst = float3(InstMatrix[0].w,InstMatrix[1].w,InstMatrix[2].w); //whole geometry position
+
+	float scale = InstMatrix[0].x; //not very safe... (what if rotation?)
+	vertPassPos.Position.xyz *= scale;
+
+	float3 forward,up,right;
+
+#if %BB_ZROTATION
+	//billboard one axis rotation based on http://www.gamedev.net/topic/546352-billboard-rotating-along-one-axis/
+	forward = normalize(ViewPos.xyz - posInst);
+	up = float3(0,0,1);
+	right = cross(up,forward);
+	forward = cross(right,up);
+#else
+	forward = CameraFront.xyz;
+	up = CameraUp.xyz;
+	right = CameraRight.xyz;
+#endif
+
+	float4x4 BBViewMatrix; //construct our view matrix
+	BBViewMatrix[0] = float4(right,0);
+	BBViewMatrix[1] = float4(up,0);
+	BBViewMatrix[2] = float4(forward,0);
+	BBViewMatrix[3] = float4(posInst,1);
+
+	float4 viewPos = mul(vertPassPos.Position,BBViewMatrix); //to avoid transpose (reverse order of mul)
+
+	//and finally projection
+	OUT.HPosition = mul(g_VS_ViewProjZeroMatr, viewPos);
+
+  float4	baseTC = vertPassPos.baseTC;  
+  _TCModify(baseTC, OUT.baseTC, vertPassPos.Position, vertPassPos.ObjToTangentSpace[2], TS_DIFFUSE);
+
+  return OUT;
+}
+
+
+///////////////// pixel shader //////////////////
+
+pixout BillboardZ_PS(v2f IN)
+{
+	/*
+#if PS3  
+  #pragma sce-cgc("-texformat default COMPRESSED_RGBA_S3TC_DXT5");
+#endif
+	*/
+
+  pixout OUT;
+
+  // load the base
+  half4 baseTex = tex2D(diffuseMapSampler, IN.baseTC.xy);  
+  OUT.Color = baseTex;
+	OUT.Color.a *= 5; //more volume
+	OUT.Color = saturate(OUT.Color);
+
+  return OUT;
+}
+
+// Default technique for beams rendering
+//////////////////////////////// technique ////////////////
+
+technique General
+{
+  pass p0
+  {
+    VertexShader = BillboardZ_VS();
+    PixelShader = BillboardZ_PS();
+    
+    ZEnable = true;
+    ZWriteEnable = false;
+    CullMode = None;
+
+    SrcBlend = SRC_ALPHA;
+    DestBlend = ONE_MINUS_SRC_ALPHA;
+    AlphaBlendEnable = true;  
+  }
+}

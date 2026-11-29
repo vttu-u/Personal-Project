@@ -1,0 +1,105 @@
+// CRYENGINE Source Code File
+// Copyright 2001-2015 Crytek GmbH. All rights reserved.
+
+
+// Lean zprepass for most expensive cases, skips tessellated geom
+
+struct vert2fragZPrepass
+{
+	OUT_P
+#if %_RT_ALPHATEST || %CLIP_BY_VERTEX_COLOR
+	float4 baseTC     : TEXCOORDN;
+
+#if %BILLBOARD_ATLAS
+	half4 vBillboardAtlasProps : TEXCOORDN;
+#endif
+#endif
+};
+
+struct pixout_zprepass
+{
+#if (%_RT_MSAA_QUALITY || %_RT_MSAA_QUALITY1) && %_RT_ALPHATEST
+	uint uCoverageMask	: SV_Coverage;
+#endif
+};
+
+vert2fragZPrepass Common_ZPrepassVS(app2vertZGeneral IN)
+{
+	vert2fragZPrepass OUT = (vert2fragZPrepass)0;
+	streamPos vertPassPos = (streamPos)0;
+	streamPos_FromZ(IN, vertPassPos);
+
+#if %BILLBOARD_ATLAS
+	Matrix_Inst_General(vertPassPos, true);
+	half3 bbInstNorm = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[2].xyz);
+#endif
+
+	OUT.HPosition = Pos_VS_General(g_VS_ViewProjZeroMatr, vertPassPos);
+
+	// todo: generalize alpha testing code
+#if %_RT_ALPHATEST
+	OUT.baseTC = vertPassPos.baseTC; 
+	OUT.baseTC.wz = PBAlphaTest.wx;
+	#if %LEAVES || %BILLBOARD_ATLAS
+		float3 worldTangentS = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[0]);
+		float3 worldTangentT = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[1]);
+		float3 worldTangentN = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[2]);
+	#if %LEAVES
+		OUT.baseTC.w = ParallelOpacityFalloff(vertPassPos.WorldPos.xyz, worldTangentN.xyz, CapOpacityFalloff, OUT.baseTC.w);
+	#endif
+
+	#if %BILLBOARD_ATLAS
+		OUT.vBillboardAtlasProps.xyz = -vertPassPos.WorldPos.xyz;
+		OUT.vBillboardAtlasProps.w = -atan2(bbInstNorm.x, bbInstNorm.y);
+	#endif
+
+	#endif
+#endif
+
+#if %CLIP_BY_VERTEX_COLOR
+	OUT.baseTC.w += max(0, ClipControl - vertPassPos.Color.g);
+#endif
+
+  return OUT;
+}
+
+pixout_zprepass Common_ZPrepassPS(vert2fragZPrepass IN)
+{
+	pixout_zprepass OUT = (pixout_zprepass) 0;
+
+#if %_RT_ALPHATEST
+	half fDiffuseAlpha = GetTexture2D(diffuseMapSampler, IN.baseTC.xy).a;
+
+	#if %BILLBOARD_ATLAS
+		half billboardAtlasIndex = GetBillboardAtlasIndex(IN.vBillboardAtlasProps.xyz, IN.vBillboardAtlasProps.w, IN.HPosition.xy);
+		fDiffuseAlpha = billboardAtlasDiffuse.Sample(TrilinearWrapSamplerState, float3(IN.baseTC.xy, billboardAtlasIndex)).a;
+	#endif
+
+	#if (%_RT_MSAA_QUALITY || %_RT_MSAA_QUALITY1) && %_RT_ALPHATEST
+		 GetAlphaCoverageMask( diffuseMapSampler, IN.baseTC.xy, IN.baseTC.w, fDiffuseAlpha, OUT.uCoverageMask);
+	#endif
+
+	clip(fDiffuseAlpha - IN.baseTC.w);
+#elif %CLIP_BY_VERTEX_COLOR
+	clip(-IN.baseTC.w);
+#endif
+
+	return OUT;
+}
+
+technique ZPrepass
+{
+	pass p0
+	{
+		VertexShader = Common_ZPrepassVS() ZVS;
+		PixelShader = Common_ZPrepassPS() ZPS;
+
+		ZEnable = true;
+		ZWriteEnable = true; 
+		CullMode = Back;
+
+#if %GRASS || %LEAVES
+		CullMode = None;
+#endif
+	}
+}

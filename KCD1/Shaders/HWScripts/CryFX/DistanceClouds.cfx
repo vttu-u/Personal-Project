@@ -1,0 +1,499 @@
+// CRYENGINE Source Code File
+// Copyright 2001-2015 Crytek GmbH. All rights reserved.
+
+#include "Common.cfi"
+#include "ShadeLib.cfi"
+
+float Script : STANDARDSGLOBAL
+<
+	string Script =
+		"Public;"
+		"Decal;"
+		"ShaderDrawType = General;"
+        "ShaderType = FX;"
+>;
+
+#if !%SIMPLE
+
+float4 CameraRightVector			: PB_CameraRight;
+float4 CameraUpVector				: PB_CameraUp;
+
+float3 ShadeColorFromSun			: PB_CloudShadingColorSun;
+float3 AmbientSunny					: PB_CloudShadingColorAmbientSunny;
+
+
+#if %ADVANCED
+
+float AlphaMultiplier
+float3 ShadeColorFromSky 			: PB_CloudShadingColorSky;
+
+<
+  psregister = PS_REG_PM_3.x;
+	string UIHelp = "Alpha multiplier for cloud texture";
+	string UIName = "Alpha Multiplier";
+		
+	string UIWidget = "slider";
+	float UIMin = 0.1;
+	float UIMax = 6.0;
+	float UIStep = 0.05;
+> = 1.0;
+
+
+float CloudHeight
+<
+  psregister = PS_REG_PM_3.z;
+	string UIHelp = "Height of the cloud layer";
+	string UIName = "Cloud Height";
+	
+	string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.001;
+> = 0.3;
+
+float DensitySun
+<
+  psregister = PS_REG_PM_3.w;
+	string UIHelp = "Cloud density used for sun light scattering";
+	string UIName = "Density Sun";
+		
+	string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 6.0;
+	float UIStep = 0.05;
+> = 1.5;
+
+float DensitySky
+<
+  psregister = PS_REG_PM_4.x;
+	string UIHelp = "Cloud density used for sky light scattering";
+	string UIName = "Density Sky";
+		
+	string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 16.0;
+	float UIStep = 0.1;
+> = 4.5;
+
+#else
+
+float Attenuation
+<
+  psregister = PS_REG_PM_3.x;
+	string UIHelp = "Attenuation of light scattered through cloud";
+	string UIName = "Attenuation";
+	string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 5.0;
+	float UIStep = 0.01;
+> = 1.0;
+
+
+float StepSize
+<
+  psregister = PS_REG_PM_3.y;
+	string UIHelp = "Step size through cloud texture";
+	string UIName = "StepSize";
+	
+	string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 100.0;
+	float UIStep = 0.001;
+> = 0.01;
+
+
+float SunColorMultiplier
+<
+  psregister = PS_REG_PM_3.w;
+	string UIHelp = "Sun color multiplier";
+	string UIName = "SunColorMultiplier";
+		
+	string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 16.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+float AmbientColorMultiplier
+<
+  psregister = PS_REG_PM_4.y;
+	string UIHelp = "Ambient color multiplier";
+	string UIName = "AmbientColorMultiplier";
+		
+	string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 16.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+
+float Phase
+<
+  psregister = PS_REG_PM_5.z;
+	string UIHelp = "Phase of cloud evolution";
+	string UIName = "Phase";
+		
+	string UIWidget = "slider";
+	float UIMin = 0;
+	float UIMax = 1;
+	float UIStep = 0.01;
+> = 0.0;
+
+#endif
+
+#else
+
+float3 ShadeColorFromSun			: PB_CloudShadingColorSun;
+float3 AmbientSunny					: PB_CloudShadingColorAmbientSunny;
+
+float Opacity
+<
+  psregister = PS_REG_PM_3.x;
+	string UIHelp = "Opacity modifier for the cloud";
+	string UIName = "Opacity";
+	string UIWidget = "slider";
+	float UIMin = 0.0;
+	float UIMax = 1.0;
+	float UIStep = 0.01;
+> = 1.0;
+
+float Exposure
+<
+  psregister = PS_REG_PM_3.y;
+	string UIHelp = "Exposure to enable HDR on LDR texture";
+	string UIName = "Exposure";
+	string UIWidget = "slider";
+	float UIMin = 0.1;
+	float UIMax = 40.0;
+	float UIStep = 0.1;
+> = 1.0;
+
+#endif
+
+#if %CLOUD_EVOLUTION
+
+float noiseContr
+<
+  psregister = PS_REG_PM_5.y;
+	string UIHelp = "Amount of noise in ambient light, bigger = less noise";
+	string UIName = "Noise contribution";
+		
+	string UIWidget = "slider";
+	float UIMin = 0;
+	float UIMax = 16;
+	float UIStep = 0.01;
+> = 8;
+
+#endif
+
+sampler2D diffuseSampler = sampler_state
+{
+	Texture = $Diffuse;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct a2v
+{
+	float4 Position	: POSITION;
+	float2 baseTC	: TEXCOORD0;
+	float4 color	: COLOR0;
+	// WH[Woody]: packed tangent space
+	int2 Tangent	: TANGENT;
+	int2 Binormal	: BINORMAL;
+};
+
+
+struct v2f
+{
+	float4 Position		: POSITION;
+	float2 baseTC		: TEXCOORD0;
+	float3 toSun		: TEXCOORD1;
+	float4 Time 		: TEXCOORD2;
+	float4 RangeAndSaturaion :	TEXCOORD3;
+};
+
+
+struct v2f_simple
+{
+	float4 Position		: POSITION;
+	float2 baseTC		: TEXCOORD0;
+	float4 RangeAndSaturaion :	TEXCOORD3;
+};
+
+ 
+v2f DistanceCloudsVS(a2v IN)
+{
+	v2f OUT = (v2f)0;
+
+	// Position in screen space
+	float4 vPos = IN.Position;
+	OUT.Position = mul(vpMatrix, vPos);
+	
+#ifndef %_RT_REVERSE_DEPTH
+	OUT.Position.z = OUT.Position.w;
+#else
+	OUT.Position.z = 0;
+#endif
+	OUT.baseTC.xy = IN.baseTC.xy;
+	OUT.RangeAndSaturaion.ar = IN.color.ar;	
+	
+	// WH[Woody]: Tangent and Binormal X,Y are encoded to 15bits of R16G16_SINT format
+	//						LSB of X is used as SIGN of Z coordinate for Tan/Bin and LSB of Y is used as SIGN of Normal vec	
+	half4 outTangent;
+	half4 outBinormal;
+	DecodePackedTangentSpace(IN.Tangent, IN.Binormal, outTangent, outBinormal);
+
+	float3x3 objToTangentSpace;
+	objToTangentSpace[0] = outTangent.xyz;
+	objToTangentSpace[1] = outBinormal.xyz;
+	objToTangentSpace[2] = normalize(cross(objToTangentSpace[0], objToTangentSpace[1])) * outTangent.w;
+	
+	#if %USE_OBJECT_TRANSFORM
+		float4x4 InstMatrix = float4x4( float4(1, 0, 0, 0),
+								  float4(0, 1, 0, 0),
+								  float4(0, 0, 1, 0),
+								  float4(0, 0, 0, 1));
+		InstMatrix[0] = ObjWorldMatrix[0];
+		InstMatrix[1] = ObjWorldMatrix[1];
+		InstMatrix[2] = ObjWorldMatrix[2];
+	
+		float3x3 WorldTangentSpace;
+  
+		WorldTangentSpace[0] = normalize( mul((const float3x3)InstMatrix, objToTangentSpace[0]) );
+		WorldTangentSpace[1] = normalize( mul((const float3x3)InstMatrix, objToTangentSpace[1]) );
+		WorldTangentSpace[2] = (cross(WorldTangentSpace[0], WorldTangentSpace[1])) * outTangent.w;
+    
+		OUT.toSun = mul( WorldTangentSpace, g_VS_SunLightDir.xyz );
+	#else
+		OUT.toSun = mul( objToTangentSpace, g_VS_SunLightDir.xyz );
+	#endif
+
+	#if %CLOUD_EVOLUTION
+		// Output time
+		OUT.Time = g_VS_AnimGenParams;
+	#endif
+    return OUT; 
+}
+
+
+pixout DistanceCloudsPS(v2f IN)
+{
+	pixout OUT;
+	
+  // Debug output
+ #if %_RT_DEBUG0 || %_RT_DEBUG1 || %_RT_DEBUG2 || %_RT_DEBUG3
+  DebugOutput(OUT.Color, float4(IN.baseTC, 0, 1));
+  return OUT;
+ #endif
+
+	//Setting vars influencing the treshold of clouds
+	float AlphaSaturation = IN.RangeAndSaturaion.a;
+	float AlphaRange = IN.RangeAndSaturaion.r;
+	float maxAlpha = AlphaSaturation+AlphaRange;
+
+	float2 uv = IN.baseTC.xy;
+	float3 toSun = normalize( IN.toSun.xyz );
+
+//#define KUBA
+#ifdef KUBA
+	//Depth of raytracing
+	const int c_numSamples = 8;
+	float c_portion = (1.0/c_numSamples);
+	
+	//Getting the sun vector and amplying some magic to get nice sampleDir
+	float2 sampleDir = (0.3+0.7*toSun.xy) *  0.05 / c_numSamples;
+
+	float4 tex = GetTexture2D( diffuseSampler, uv );
+	
+	//Setting diferent shading contributions
+	float normT = 0;
+	float normHp = 0;
+	float normHpNeg = 0;
+	
+	//Raytracing
+	float offset = 10.0;
+	for( int i = 0; i < c_numSamples; i++ )
+	{	
+		// Sampling the texture. First folowing the sunlight vector, second going against it 
+		float t = GetTexture2D( diffuseSampler, uv + (i+offset) * sampleDir).x;
+		float hp = GetTexture2D( diffuseSampler, uv + (i) * -sampleDir ).x;	
+		
+		// NormT is getting contribution from folowing the sunlight vector creating basic shading information
+		normT += smoothstep(AlphaSaturation, maxAlpha ,t);
+		
+		// NormHp and NormHpNeg are highpassing the informations to be used for details. Both directions are calculated
+		normHp += smoothstep((i*c_portion),((i+2)*c_portion),t);
+		normHpNeg += smoothstep((i*c_portion),((i+2)*c_portion),hp);
+	}
+
+	//Normalizing shading passes
+	normT = saturate(normT/c_numSamples);
+	normHp = saturate(normHp/c_numSamples);
+	normHpNeg = saturate(normHpNeg/c_numSamples);
+	
+	//Mixing passes together to produce shadows(with magical formula producing best results)
+	float c = smoothstep(0, 2.5,(sqrt(1-normHpNeg)+normHp+normT)) ;
+
+#else
+	// WH[Woody]: optimized approximation
+	float4 tex = GetTexture2D(diffuseSampler, uv);
+	float c = GetTexture2D(diffuseSampler, uv +	toSun.xy * 0.03).x;
+#endif
+
+	//Getting the alpha channel
+	float a = sqrt(smoothstep(AlphaSaturation, maxAlpha, tex.x));
+	
+	//Finalizing shading by blending between sun and ambient color based on shadows
+	float3 col = lerp(SunColorMultiplier * ShadeColorFromSun.xyz, AmbientColorMultiplier * AmbientSunny.xyz, c);
+	
+	// Re-scale range
+	col *= PS_HDR_RANGE_ADAPT_MAX;
+
+	half4 Color = half4( col, a );
+
+	HDROutput(OUT, Color, 1);
+	
+	return OUT;
+}
+
+
+int GetNumSamples()
+{
+  const int quality = GetShaderQuality();
+  int nSamples = 16;
+  if (quality > QUALITY_LOW)
+    nSamples = 24;
+  if (quality > QUALITY_MEDIUM)
+    nSamples = 32;
+  if (quality > QUALITY_HIGH)
+    nSamples = 48;
+  return nSamples;
+}
+
+pixout DistanceCloudsAdvancedPS(v2f IN)
+{
+	pixout OUT;
+
+	const int numSamples = GetNumSamples();
+
+	// Q: is this a greyscale map?
+	float height = GetTexture2D( diffuseSampler, IN.baseTC.xy ).x;
+	
+	clip( height - 0.0001 );
+	
+	float3 curTracePos = float3( IN.baseTC.xy, height * CloudHeight );
+	float3 toSun = normalize( IN.toSun.xyz );
+	
+	// Intersection of sun vector with cloud AABB using slabs
+	float3 invToSun = 1.0 / (toSun == 0 ? float3(0.00001, 0.00001, 0.00001) : toSun);
+	float3 tbottom = (float3( 0, 0, -CloudHeight ) - curTracePos) * invToSun;
+	float3 ttop = (float3( 1, 1, CloudHeight ) - curTracePos) * invToSun;
+	float3 tmax = max( ttop, tbottom );
+	float2 t0 = min( tmax.xx, tmax.yz );
+	float distAABB = min( t0.x, t0.y );
+	
+	float3 sampleDir = toSun * distAABB / numSamples;
+	
+	// Accumulate cloud density along sun vector
+	float density = 0;
+	[unroll]
+	for( int i = 0; i < numSamples; i++ )
+	{
+		curTracePos += sampleDir;
+		float height2 = GetTexture2D( diffuseSampler, curTracePos.xy ).x * CloudHeight;
+		density += abs( curTracePos.z ) < height2 ? height2 : 0.0;
+	}
+	
+	density *= 64.0 / numSamples;
+	
+	// Sky light scattering
+	float scatteringSky = exp( -height * CloudHeight * DensitySky );
+	
+	// Sun light forward scattering
+	float scatteringSun = exp( -DensitySun * density );
+	
+	// Full shading
+	float3 col = ShadeColorFromSky.xyz * scatteringSky + ShadeColorFromSun.xyz * scatteringSun;
+	
+	// Opacity
+	float alpha = pow( saturate( height * AlphaMultiplier ), AlphaSaturation );
+  
+	// Final color encoding
+	half4 Color = half4( col * PS_HDR_RANGE_ADAPT_MAX, alpha );
+	HDROutput( OUT, Color, 1 );
+
+	return OUT;
+}
+
+
+v2f_simple DistanceCloudsSimpleVS(a2v IN)
+{
+	v2f_simple OUT = (v2f_simple)0;
+
+	// Position in screen space
+	float4 vPos = IN.Position;
+	OUT.Position = mul(vpMatrix, vPos);
+	OUT.Position.z = OUT.Position.w;
+	OUT.RangeAndSaturaion.ar = IN.color.ar;	
+	
+#if %_RT_REVERSE_DEPTH
+	OUT.Position.z = OUT.Position.w - OUT.Position.z;
+#endif
+	
+	OUT.baseTC.xy = IN.baseTC.xy;
+
+	return OUT; 
+}
+
+
+pixout DistanceCloudsSimplePS(v2f_simple IN)
+{
+	pixout OUT;
+		
+   // Debug output
+ #if %_RT_DEBUG0 || %_RT_DEBUG1 || %_RT_DEBUG2 || %_RT_DEBUG3
+   DebugOutput(OUT.Color, float4(IN.baseTC, 0, 1));
+   return OUT;
+ #endif
+ 
+	half4 col = GetTexture2D(diffuseSampler, IN.baseTC.xy);
+	
+	OUT.Color.a = col.x*(1-IN.RangeAndSaturaion.a)*(1-IN.RangeAndSaturaion.a)*1;
+	
+	OUT.Color.rgb = lerp(ShadeColorFromSun.xyz,AmbientSunny.xyz, IN.RangeAndSaturaion.a*0.3); //Exposure;
+
+  // Re-scale range
+  OUT.Color.rgb *= PS_HDR_RANGE_ADAPT_MAX;
+
+	return OUT;
+}
+
+
+technique General
+{
+	pass p0
+	{
+#if !%SIMPLE
+		VertexShader = DistanceCloudsVS() DistanceCloudsVS;
+#else
+		VertexShader = DistanceCloudsSimpleVS() DistanceCloudsVS;
+#endif
+		ZEnable = true;
+		ZWriteEnable = false;
+		CullMode = None;
+		
+		AlphaBlendEnable = true;
+		SrcBlend = SrcAlpha;
+		DestBlend = InvSrcAlpha;
+#if !%SIMPLE
+		#if %ADVANCED
+			PixelShader = DistanceCloudsAdvancedPS() DistanceCloudsPS;
+		#else
+			PixelShader = DistanceCloudsPS() DistanceCloudsPS;
+		#endif
+#else
+		PixelShader = DistanceCloudsSimplePS() DistanceCloudsPS;
+#endif
+	}
+}
